@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Secure payment · SortMyEntries{% endblock %}
+{% block content %}
+<section class="card" style="max-width:560px;justify-self:center">
+  <h1>Opening Cashfree checkout…</h1>
+  <p class="sub">Complete payment in the secure Cashfree window. Do not refresh this page.</p>
+  <a id="retry" class="btn" href="#">Open checkout</a>
+</section>
+<script src="https://sdk.cashfree.com/js/v3/cashfree.js"></script>
+<script>
+  const paymentSessionId = {{ payment_session_id|tojson }};
+  const cashfree = Cashfree({mode: {{ ("production" if config.get("CASHFREE_ENV") == "production" else "sandbox")|tojson }}});
+  const checkout = () => cashfree.checkout({paymentSessionId, redirectTarget: "_self"});
+  document.getElementById("retry").addEventListener("click", event => { event.preventDefault(); checkout(); });
+  checkout();
+</script>
+{% endblock %}

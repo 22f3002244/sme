@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{% block title %}SortMyEntries{% endblock %}</title>
+  <link rel="stylesheet" href="{{ asset_url('style.css') }}">
+</head>
+<body>
+<header><div class="wrap">
+  <a class="logo" href="/">SortMyEntries</a>
+  <nav>
+    <a href="/">Explore</a>
+    {% if current_user %}
+      <a href="/sell.html">Sell</a><a href="/order.html">My orders</a><a href="/account.html">Account</a>
+      {% if current_user.role.value == "admin" %}<a href="/admin.html">Admin</a>{% endif %}
+      <form method="post" action="/logout" class="inline-form"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><button class="chip">Sign out</button></form>
+    {% else %}
+      <a href="/login.html">Sign in</a>
+    {% endif %}
+  </nav>
+</div></header>
+<main class="wrap">
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}<p class="note {{ category }}">{{ message }}</p>{% endfor %}
+  {% endwith %}
+  {% block content %}{% endblock %}
+</main>
+<footer class="wrap">SortMyEntries · Tickets and payments are subject to organiser rules and Cashfree availability.</footer>
+</body>
+</html>

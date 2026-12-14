@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}Admin console · SortMyEntries{% endblock %}
+{% block content %}
+<div><h1>Admin console</h1><p class="sub">Review booking proof, resolve disputes, and release seller settlement.</p></div>
+<section class="stack">
+  <h2>Listings for review</h2>
+  {% for item in reviews %}
+    <form class="card" method="post" action="/admin/listings/{{ item.id }}/review">
+      <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+      <div class="row between"><h3>{{ item.listing.event }}</h3><span class="tag warn">In review</span></div>
+      <div class="cols"><div class="stack">
+        {% if item.proof %}<video controls playsinline src="/admin/proofs/{{ item.proof }}"></video>{% else %}<p class="note bad">No recording found.</p>{% endif %}
+        <dl><dt>Seller</dt><dd>{{ item.seller }}</dd><dt>Event date</dt><dd>{{ item.listing.date }}</dd>
+          <dt>Venue</dt><dd>{{ item.listing.venue }}, {{ item.listing.city }}</dd><dt>Seat</dt><dd>{{ item.listing.seat }} × {{ item.listing.qty }}</dd>
+          <dt>Booking ID</dt><dd>{{ item.booking_ref }}</dd><dt>Paid per ticket</dt><dd>{{ item.listing.paid_paise|inr }}</dd>
+          <dt>Listing price</dt><dd>{{ item.listing.price_paise|inr }} (+{{ item.listing.markup }}%)</dd></dl>
+      </div><div class="stack">
+        {% for key, label in [
+          ('name_matches', 'Account name or phone matches seller'),
+          ('event_matches', 'Event, date, and seat match'),
+          ('booking_ref_matches', 'Booking reference matches'),
+          ('price_matches', 'Price paid matches recording'),
+          ('code_visible', 'One-time code is visible'),
+          ('no_editing_signs', 'No signs of editing'),
+        ] %}<label class="check"><input type="checkbox" name="{{ key }}"><span>{{ label }}</span></label>{% endfor %}
+        <label>Rejection reason<textarea name="reason" maxlength="1000"></textarea></label>
+        <div class="row"><button name="decision" value="approve">Approve and publish</button><button class="danger" name="decision" value="reject">Reject</button></div>
+      </div></div>
+    </form>
+  {% else %}<p class="note">No listings waiting for review.</p>{% endfor %}
+</section>
+<section class="stack">
+  <h2>Seller payouts</h2>
+  {% for item in payouts %}
+    <div class="card"><h3>{{ item.listing.event }}</h3><dl>
+      <dt>Seller</dt><dd>{{ item.seller }}</dd><dt>UPI</dt><dd>{{ item.upi }}</dd>
+      <dt>Ticket subtotal</dt><dd>{{ item.subtotal|inr }}</dd>
+      <dt>Buyer platform fee ({{ item.buyer_fee_percent }}%)</dt><dd>{{ item.buyer_fee|inr }}</dd>
+      <dt>Seller commission ({{ item.seller_fee_percent }}%)</dt><dd>-{{ item.seller_fee|inr }}</dd>
+      <dt>Buyer paid</dt><dd>{{ item.buyer_total|inr }}</dd>
+      <dt>Seller net payout</dt><dd class="big">{{ item.amount|inr }}</dd>
+    </dl>
+      {% if not item.released %}
+        <form method="post" action="/admin/orders/{{ item.id }}/release"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><button>Release Cashfree settlement</button></form>
+      {% else %}
+        <p class="note ok">Settlement released for processing. Confirm only after verifying it in Cashfree.</p>
+        <form method="post" action="/admin/orders/{{ item.id }}/paid" class="fields"><input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+          <label>Actual Cashfree settlement reference / UTR<input name="utr" minlength="6" maxlength="64" required></label><button>Confirm payout received</button>
+        </form>
+      {% endif %}
+    </div>
+  {% else %}<p class="note">No payouts waiting.</p>{% endfor %}
+</section>
+<section class="stack">
+  <h2>Open disputes</h2>
+  {% for item in disputes %}
+    <div class="card"><h3>{{ item.listing.event }}</h3><p>{{ item.reason }}</p><p>Amount at issue: {{ item.amount|inr }}</p>
+      {% for proof in item.proofs %}<a href="/orders/{{ proof.order_id }}/proofs/{{ proof.id }}">View transfer evidence</a>{% endfor %}
+      <form method="post" action="/admin/disputes/{{ item.id }}/resolve" class="stack"><input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+        <label>Resolution note<input name="note" required maxlength="1000"></label>
+        <div class="row"><button name="decision" value="refund">Refund buyer</button><button class="ghost" name="decision" value="seller">Approve seller payout</button></div>
+      </form>
+    </div>
+  {% else %}<p class="note">No open disputes.</p>{% endfor %}
+</section>
+{% endblock %}

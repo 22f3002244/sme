@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}{{ listing.event }} · SortMyEntries{% endblock %}
+{% block content %}
+<div class="stack">
+  <div><a href="/">← All tickets</a><h1>{{ listing.event }}</h1><p class="sub">{{ listing.date|replace("T", " ")|truncate(22, True, "") }} · {{ listing.venue }}, {{ listing.city }}</p></div>
+  <div class="cols">
+    <div class="stack">
+      <section class="card"><h2>Ticket details</h2><dl>
+        <dt>Seat / section</dt><dd>{{ listing.seat }}</dd><dt>Tickets in listing</dt><dd>{{ listing.qty }} (sold together)</dd>
+        <dt>Seller paid, each</dt><dd>{{ listing.paid_paise|inr }}</dd><dt>Markup</dt><dd>{{ listing.markup }}% (maximum 8%)</dd>
+        <dt>Delivery</dt><dd>{{ listing.format|replace("_", " ")|upper }}</dd>
+      </dl></section>
+      <section class="card"><h2>Buyer protection</h2><p>Seller booking proof has been reviewed. Payment is handled by Cashfree, and seller settlement is only initiated after you confirm receipt. A seller transfer deadline of two hours applies after payment.</p></section>
+    </div>
+    <form class="card sticky" method="post" action="/checkout/{{ listing.id }}">
+      <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+      <h2>Buy</h2>
+      <dl>
+        <dt>{{ listing.qty }} × {{ listing.price_paise|inr }} ticket price</dt><dd>{{ listing.subtotal_paise|inr }}</dd>
+        <dt>Buyer platform fee ({{ listing.buyer_fee_percent }}%)</dt><dd>{{ listing.buyer_fee_paise|inr }}</dd>
+      </dl>
+      <dl class="total"><dt>You pay</dt><dd class="big">{{ listing.buyer_total_paise|inr }}</dd></dl>
+      {% if current_user %}
+        <label>Phone or email on your ticketing app<input name="transfer_to" required minlength="5" maxlength="320"></label>
+        <p class="hint">A valid mobile number is also required in account settings for Cashfree checkout.</p>
+        <label class="check"><input type="checkbox" required><span>I understand the organiser’s rules apply and will confirm only after I can see the ticket.</span></label>
+        <button>Continue to Cashfree</button>
+      {% else %}
+        <p>Sign in before starting checkout.</p><a class="btn" href="/login.html">Sign in with Google</a>
+      {% endif %}
+      <p class="hint">The seller is paid only after you confirm the ticket is yours.</p>
+    </form>
+  </div>
+</div>
+{% endblock %}

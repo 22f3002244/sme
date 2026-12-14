@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}Sell a ticket · SortMyEntries{% endblock %}
+{% block content %}
+<div><h1>Sell a ticket</h1><p class="sub">Submit your ticket details and a booking screen recording. Listings are held for review before publication.</p></div>
+<form method="post" action="/sell.html" enctype="multipart/form-data" class="stack">
+  <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+  <section class="card"><h2>Ticket details</h2><div class="fields">
+    <label>Event name<input name="event_name" maxlength="200" required></label>
+    <label>Category<select name="category" required>{% for category in categories %}<option value="{{ category.value }}">{{ category.value|title }}</option>{% endfor %}</select></label>
+    <label>Date and time<input name="event_at" type="datetime-local" required></label>
+    <label>City<input name="city" maxlength="80" required></label><label>Venue<input name="venue" maxlength="200" required></label>
+    <label>Seat or section<input name="seat" maxlength="120" required></label>
+    <label>Number of tickets<input name="quantity" type="number" min="1" max="6" value="1" required></label>
+    <label>Booked on<input name="booking_platform" maxlength="60" required placeholder="BookMyShow, District, etc."></label>
+    <label>Booking ID<input name="booking_ref" maxlength="100" required></label>
+    <label>Delivery format<select name="delivery_format" required>{% for fmt in delivery_formats %}<option value="{{ fmt.value }}">{{ fmt.value|replace("_", " ")|title }}</option>{% endfor %}</select></label>
+  </div></section>
+  <section class="card"><h2>Booking proof</h2>
+    <p>Show this one-time code while recording your booking history. Do not open or reveal the ticket QR/barcode.</p>
+    <div class="code">{{ verification_code }}</div><input type="hidden" name="verification_code" value="{{ verification_code }}">
+    <ul><li>Show the account name or phone, event, date, seat, booking ID and price paid.</li><li>Do not show any QR code or barcode.</li></ul>
+    <div class="row">
+      <button type="button" id="start-recording">Record screen</button>
+      <button type="button" id="stop-recording" class="ghost" hidden>Stop and attach</button>
+      <span id="recording-timer" class="rec" hidden></span>
+    </div>
+    <p id="recording-status" class="note" role="status" aria-live="polite">Choose the screen or window with your booking, then stop sharing in the browser toolbar. The video attaches here automatically.</p>
+    <label>Or upload an existing recording<input id="proof" type="file" name="proof" accept="video/*" required><small>Video only; maximum 50 MB. No audio is captured by in-app recording. The file is uploaded with your listing, kept in private storage, and deleted 15 days after the event unless an open dispute requires it.</small></label>
+    <video id="proof-preview" controls playsinline hidden></video>
+    <button type="button" id="remove-proof" class="danger" hidden>Remove recording</button>
+  </section>
+  <section class="card"><h2>Price</h2><div class="fields">
+    <label>Price paid per ticket (₹)<input name="paid_unit_rupees" type="number" min="1" step="0.01" required></label>
+    <label>Markup (%)<input name="markup_percent" type="number" min="0" max="8" value="5" required></label>
+  </div>
+    <p class="hint">The backend calculates the listed price and enforces the 8% maximum.</p>
+    <p class="hint">After buyer confirmation, the seller receives the ticket subtotal minus a 3% platform commission. Buyers also pay a 5% platform fee at checkout.</p>
+    <label class="check"><input type="checkbox" required><span>I own this ticket, its terms allow transfer, and it is not listed elsewhere.</span></label>
+    <button>Submit for review</button>
+  </section>
+</form>
+<section class="card">
+  <h2>Cashfree seller payout setup</h2>
+  <p class="hint">Complete seller verification before your listing can be approved. Your account needs a phone number and UPI ID.</p>
+  <form method="post" action="/seller/payout-setup" class="fields">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <label>PAN<input name="pan" maxlength="10" pattern="[A-Za-z]{5}[0-9]{4}[A-Za-z]" required></label><button>Set up Cashfree payouts</button>
+  </form>
+</section>
+<script src="{{ asset_url('sell.js') }}" defer></script>
+{% endblock %}

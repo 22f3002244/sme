@@ -1,0 +1,118 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Scheduled SortMyEntries background tasks for AWS.
+
+Parameters:
+  DatabaseUrl:
+    Type: String
+    NoEcho: true
+  FlaskSecretKey:
+    Type: String
+    NoEcho: true
+  DataEncryptionKey:
+    Type: String
+    NoEcho: true
+  CashfreeClientId:
+    Type: String
+    NoEcho: true
+  CashfreeClientSecret:
+    Type: String
+    NoEcho: true
+  CashfreeEnvironment:
+    Type: String
+    Default: production
+    AllowedValues:
+      - sandbox
+      - production
+  SiteUrl:
+    Type: String
+  S3BucketName:
+    Type: String
+  S3KmsKeyId:
+    Type: String
+    Default: ""
+  CloudFrontUrl:
+    Type: String
+  StaticAssetVersion:
+    Type: String
+    Default: ""
+  SesFromEmail:
+    Type: String
+  SesIdentityArn:
+    Type: String
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+  LambdaSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+
+Resources:
+  BackgroundJobs:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: lambda_handler.handler
+      Runtime: python3.12
+      Architectures:
+        - x86_64
+      Timeout: 120
+      MemorySize: 512
+      ReservedConcurrentExecutions: 1
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroupId
+      Environment:
+        Variables:
+          APP_ENV: production
+          AWS_REGION: !Ref AWS::Region
+          DATABASE_URL: !Ref DatabaseUrl
+          FLASK_SECRET_KEY: !Ref FlaskSecretKey
+          DATA_ENCRYPTION_KEY: !Ref DataEncryptionKey
+          CASHFREE_CLIENT_ID: !Ref CashfreeClientId
+          CASHFREE_CLIENT_SECRET: !Ref CashfreeClientSecret
+          CASHFREE_ENV: !Ref CashfreeEnvironment
+          SITE_URL: !Ref SiteUrl
+          COOKIE_SECURE: "true"
+          BACKGROUND_TASKS_ONLY: "true"
+          S3_BUCKET: !Ref S3BucketName
+          S3_SSE_KMS_KEY_ID: !Ref S3KmsKeyId
+          CLOUDFRONT_URL: !Ref CloudFrontUrl
+          STATIC_ASSET_VERSION: !Ref StaticAssetVersion
+          SES_FROM_EMAIL: !Ref SesFromEmail
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action:
+                - s3:DeleteObject
+                - s3:DeleteObjectVersion
+              Resource: !Sub "arn:${AWS::Partition}:s3:::${S3BucketName}/private/proofs/*"
+            - Effect: Allow
+              Action:
+                - s3:ListBucketVersions
+              Resource: !Sub "arn:${AWS::Partition}:s3:::${S3BucketName}"
+              Condition:
+                StringLike:
+                  s3:prefix:
+                    - private/proofs/*
+            - Effect: Allow
+              Action:
+                - ses:SendEmail
+              Resource: !Ref SesIdentityArn
+      Events:
+        PurgeExpiredProofs:
+          Type: Schedule
+          Properties:
+            Schedule: cron(30 21 * * ? *)
+            Input: '{"task":"proof_purge"}'
+        PaymentReconciliation:
+          Type: Schedule
+          Properties:
+            Schedule: rate(5 minutes)
+            Input: '{"task":"payment_reconciliation"}'
+
+  BackgroundJobsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${BackgroundJobs}"
+      RetentionInDays: 30

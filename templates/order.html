@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block title %}Order updates · SortMyEntries{% endblock %}
+{% block content %}
+<div><h1>Order updates</h1><p class="sub">Buyer payment, ticket transfer, receipt confirmation, then seller settlement.</p></div>
+<div class="stack">
+{% for order in orders %}
+  <section class="card">
+    <div class="row between"><h2>{{ order.listing.event }}</h2><span class="tag {% if order.status == 'completed' %}ok{% elif order.status in ['disputed','refunded','cancelled'] %}bad{% else %}warn{% endif %}">{{ order.status|replace("_", " ")|title }}</span></div>
+    <div class="cols">
+      <div class="stack">
+        <dl><dt>Order</dt><dd class="mono">{{ order.id }}</dd><dt>When</dt><dd>{{ order.listing.date|replace("T", " ")|truncate(22, True, "") }}</dd>
+          <dt>Seat / quantity</dt><dd>{{ order.listing.seat }} × {{ order.listing.qty }}</dd>
+          <dt>Ticket subtotal</dt><dd>{{ order.subtotal_paise|inr }}</dd>
+          {% if order.is_buyer %}
+            <dt>Buyer platform fee ({{ order.buyer_fee_percent }}%)</dt><dd>{{ order.buyer_fee_paise|inr }}</dd>
+            <dt>Total charged</dt><dd>{{ order.total_paise|inr }}</dd>
+          {% else %}
+            <dt>Seller platform commission ({{ order.seller_fee_percent }}%)</dt><dd>-{{ order.seller_fee_paise|inr }}</dd>
+            <dt>Seller net payout</dt><dd>{{ order.seller_payout_paise|inr }}</dd>
+          {% endif %}
+          {% if order.is_buyer %}<dt>Transfer to</dt><dd>{{ order.transfer_to }}</dd>{% endif %}
+          {% if order.transfer_due_at %}<dt>Transfer deadline</dt><dd>{{ order.transfer_due_at.strftime("%Y-%m-%d %H:%M UTC") }}</dd>{% endif %}
+        </dl>
+        <div class="stack"><h3>Timeline</h3>{% for event in order.events %}
+          <p class="hint">{{ event.message }} · {{ event.created_at.strftime("%Y-%m-%d %H:%M UTC") }}</p>
+        {% endfor %}</div>
+      </div>
+      <div class="stack">
+        {% if not order.is_buyer and order.status == 'awaiting_transfer' %}
+          <p>{{ order.listing.format|upper }} delivery: send the ticket using your booking app before the two-hour deadline.</p>
+          <form method="post" action="/orders/{{ order.id }}/transferred" enctype="multipart/form-data" class="stack">
+            <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+            <label>Transfer evidence (image, video, or PDF)<input type="file" name="proof" accept="image/*,video/*,.pdf" required></label>
+            <button>Mark as transferred</button>
+          </form>
+        {% elif order.is_buyer and order.status == 'awaiting_confirmation' %}
+          <p>Check that the ticket is in your booking app and has the right event, date and seat. Do not confirm from a screenshot alone.</p>
+          {% for proof in order.transfer_proofs %}<a href="/orders/{{ order.id }}/proofs/{{ proof.id }}">View seller transfer evidence</a>{% endfor %}
+          <form method="post" action="/orders/{{ order.id }}/confirm"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><button>I received the ticket</button></form>
+          <form method="post" action="/orders/{{ order.id }}/dispute" class="stack"><input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+            <label>Report a problem<textarea name="reason" required maxlength="1000"></textarea></label><button class="danger">Open dispute</button>
+          </form>
+        {% elif order.status == 'payout_pending' %}
+          <p>Buyer confirmed. Cashfree seller settlement is waiting for admin release.</p>
+        {% elif order.status == 'pending_payment' %}
+          <p>Waiting for Cashfree payment confirmation. This page updates after the verified payment webhook.</p>
+        {% elif order.status == 'disputed' %}
+          <p>Payment is held while an admin reviews the dispute.</p>
+        {% elif order.status == 'completed' %}
+          <p>Cashfree seller settlement has been confirmed.</p>
+        {% else %}
+          <p class="hint">No action is available for this order status.</p>
+        {% endif %}
+      </div>
+    </div>
+  </section>
+{% else %}
+  <section class="card"><p class="sub">No orders yet. Browse available tickets to get started.</p><a class="btn" href="/">Explore tickets</a></section>
+{% endfor %}
+</div>
+{% endblock %}

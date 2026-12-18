@@ -1,0 +1,380 @@
+SORTMYENTRIES: CASHFREE AND AWS SETUP GUIDE
+==========================================
+
+This guide explains which Cashfree credentials the app needs and how to set
+up the AWS production services. Do not send passwords, API secrets, encryption
+keys, or database credentials in chat or commit them to source control.
+
+The app's AWS SAM template creates the scheduled background Lambda and its
+EventBridge schedules/log group. It does NOT create the EC2 server, RDS
+database, S3 bucket, CloudFront distribution, SES identity, domain, or full
+network. Those services must be provisioned separately.
+
+
+PART 1 - CASHFREE ACCOUNT AND CREDENTIALS
+========================================
+
+Cashfree products this project uses
+-----------------------------------
+
+1. Cashfree Payment Gateway (PG)
+   The app creates payment orders, checks payment status, and processes
+   refunds using the PG API.
+
+2. Cashfree Easy Split / vendor split
+   The app onboards sellers as vendors, splits an order to the seller, and
+   updates settlement eligibility. Ask Cashfree to enable Easy Split for the
+   account and confirm which business_type value the account must send.
+   This is account/product configuration; it is not another API secret.
+
+The app does not use a separate Cashfree Payouts API credential in its current
+payment client. Do not substitute credentials for another Cashfree product.
+
+Cashfree values required by the app
+-----------------------------------
+
+Credential/value                 Cashfree source                         App setting
+-------------------------------  --------------------------------------  ---------------------------
+PG Client ID / App ID             PG API credentials for the environment CASHFREE_CLIENT_ID
+PG Client Secret                  PG API credentials for the environment CASHFREE_CLIENT_SECRET
+Environment                       Your choice                             CASHFREE_ENV
+Easy Split business type          Confirm with Cashfree                   CASHFREE_BUSINESS_TYPE
+
+The Client ID and Client Secret are a matched pair. Sandbox credentials must
+be used with sandbox mode, and production/live credentials with production
+mode. Never mix a sandbox ID with a live secret, or vice versa.
+
+Development / sandbox configuration
+------------------------------------
+
+APP_ENV=development
+CASHFREE_ENV=sandbox
+CASHFREE_CLIENT_ID=<sandbox PG client ID>
+CASHFREE_CLIENT_SECRET=<sandbox PG client secret>
+CASHFREE_BUSINESS_TYPE=<value enabled for your Easy Split account>
+
+Production configuration
+------------------------
+
+APP_ENV=production
+CASHFREE_ENV=production
+CASHFREE_CLIENT_ID=<live PG client ID>
+CASHFREE_CLIENT_SECRET=<live PG client secret>
+CASHFREE_BUSINESS_TYPE=<value enabled for your Easy Split account>
+
+CASHFREE_ENV selects the API endpoint. APP_ENV independently enables the
+app's production security/configuration checks. Set both explicitly.
+
+Cashfree dashboard setup
+------------------------
+
+1. Enable Payment Gateway and Easy Split for the Cashfree merchant account.
+2. Get the sandbox PG Client ID and Client Secret from Cashfree's sandbox
+   API credentials. Keep them private.
+3. Ask Cashfree to confirm the Easy Split business_type value accepted for
+   this account and seller onboarding.
+4. In the Cashfree sandbox dashboard, configure the payment-success and
+   refund-status webhook events to call:
+
+       https://<staging-domain>/webhooks/cashfree
+
+   Use the publicly reachable HTTPS staging address. The app verifies the
+   webhook signature with the configured PG Client Secret.
+5. Test payments, webhook handling, refunds, vendor onboarding, splits, and
+   settlement flows using sandbox data.
+6. Only after successful staging tests, obtain the live PG Client ID and
+   Client Secret. Switch CASHFREE_ENV to production and install the matching
+   live credentials in the production environment.
+7. Configure the same webhook event types on the live account to call:
+
+       https://<production-domain>/webhooks/cashfree
+
+8. Confirm the live account's Easy Split activation, seller requirements,
+   settlement behavior, and any Cashfree approval/compliance steps before
+   accepting real orders.
+
+This marketplace charges the buyer a 5% platform fee on the ticket subtotal
+and deducts a 3% seller commission from the seller payout. Verify the displayed
+checkout amount, Cashfree order amount, seller split, and refund amount in
+sandbox before going live.
+
+
+PART 2 - AWS SETUP, STEP BY STEP
+===============================
+
+Step 1: Prepare the domain and choose an AWS region
+--------------------------------------------------
+
+1. Choose the AWS region where the application, RDS, S3, Lambda, and SES will
+   run. Keep services in the same region where practical.
+2. Register or select the application domain and decide the public HTTPS
+   address, for example https://tickets.example.com.
+3. Use that public HTTPS origin for SITE_URL. Google OAuth and Cashfree
+   webhooks must use the final public domain, not localhost.
+4. Create an AWS budget and billing alert before provisioning production
+   services. NAT gateways, RDS, data transfer, and CloudFront can incur charges.
+
+Step 2: Create the VPC and network access
+-----------------------------------------
+
+1. Create a VPC with private subnets for RDS and Lambda. Provide the required
+   subnet IDs to the SAM deployment.
+2. Deploy the web server behind an HTTPS-capable entry point, preferably an
+   Application Load Balancer (ALB), with EC2 in private subnets where possible.
+   Use a NAT gateway or suitable VPC endpoints for outbound service access.
+3. Create security groups with least-privilege rules:
+   - Public HTTPS traffic reaches the ALB/CloudFront origin only.
+   - EC2 accepts web traffic only from its trusted front end.
+   - RDS accepts PostgreSQL traffic only from the EC2 and Lambda security
+     groups.
+   - Lambda can reach RDS and required AWS endpoints.
+4. Payment reconciliation needs outbound HTTPS access to Cashfree. Provide
+   NAT or an appropriate egress route. Lambda needs S3 access through an S3
+   gateway endpoint or NAT. SES API access needs a suitable network path too.
+5. Do not expose PostgreSQL or private S3 objects to the public internet.
+
+Step 3: Create the RDS PostgreSQL database
+------------------------------------------
+
+1. Create an RDS PostgreSQL instance in the VPC, preferably not publicly
+   accessible.
+2. Enable automated backups and choose a retention period that meets recovery
+   requirements.
+3. Restrict its security group to the EC2 and Lambda security groups.
+4. Prepare the connection URL in this form:
+
+       postgresql+psycopg://USER:PASSWORD@HOST:5432/DB?sslmode=require
+
+   URL-encode special characters in the username or password. Do not use
+   SQLite in production.
+
+Step 4: Create the private S3 bucket
+------------------------------------
+
+1. Create a bucket in the selected region. Enable S3 Block Public Access and
+   default encryption.
+2. Enable versioning if required for recovery. The app's expired-proof cleanup
+   permanently deletes object versions under private/proofs/; verify that this
+   matches your retention and recovery requirements.
+3. Do not enable S3 Object Lock for proof objects if they must be permanently
+   deleted on schedule. Object Lock, replication, backups, or other retention
+   controls can preserve copies beyond the app's 15-day cleanup.
+4. Record the bucket name for S3_BUCKET.
+5. Optionally use a customer-managed KMS key. If so, set S3_SSE_KMS_KEY_ID and
+   grant the EC2 role the required KMS encrypt/decrypt/data-key permissions.
+6. Do not configure CloudFront to serve private/proofs/ or private/transfers/.
+
+Step 5: Create IAM roles and permissions
+-----------------------------------------
+
+1. Attach an EC2 instance profile to the web server. Do not put AWS access keys
+   in the app's .env file.
+2. Grant the EC2 role only the required S3 permissions on this bucket's
+   private/* objects: GetObject, PutObject, DeleteObject, DeleteObjectVersion,
+   and ListBucketVersions. Restrict bucket listing to the required prefixes.
+3. Grant the EC2 role ses:SendEmail for the verified SES sender identity.
+4. Add KMS permissions to the EC2 role only if using a customer-managed key.
+5. SAM creates the Lambda execution role and the template grants it limited
+   proof-version deletion and SES send permissions. Review the generated IAM
+   policy before deployment.
+6. The Lambda function also needs VPC network-interface permissions, which
+   SAM configures for its VPC attachment.
+
+Step 6: Create and run the EC2 web application
+----------------------------------------------
+
+1. Launch a supported Linux EC2 instance in the VPC and attach its IAM role.
+2. Install the supported Python runtime and application dependencies.
+3. Deploy the project files without .env files, local databases, or developer
+   secrets. Install requirements from requirements.txt.
+4. Configure the app's production environment variables (listed in Part 3).
+   The app reads raw environment values; it does not treat a Secrets Manager
+   ARN as the secret value. If using Secrets Manager, configure deployment or
+   startup to securely retrieve and inject the secret values.
+5. Run the app with Gunicorn:
+
+       gunicorn --workers 2 --bind 0.0.0.0:8000 --access-logfile - --error-logfile - wsgi:app
+
+6. Configure a service manager to restart Gunicorn after reboot and collect
+   its logs. Do not expose the Gunicorn port directly to the internet.
+7. Configure the front end/load balancer health check to use /healthz.
+
+Step 7: Configure HTTPS, CloudFront, and static assets
+------------------------------------------------------
+
+1. Request/validate the TLS certificate required for the chosen domain and
+   attach it to the HTTPS entry point.
+2. Create the CloudFront distribution and set its origin to the HTTPS app
+   front end (usually the ALB).
+3. Set CLOUDFRONT_URL to the distribution's HTTPS URL.
+4. Cache only /static/* GET/HEAD requests. Forward the v query parameter when
+   STATIC_ASSET_VERSION is used.
+5. Do not cache dynamic routes. Forward required cookies, query strings, and
+   POST methods to the Flask origin.
+6. Do not add the private S3 bucket or private upload prefixes as public
+   CloudFront origins/behaviors.
+
+Step 8: Configure SES
+---------------------
+
+1. Verify the sender email address or its domain in SES in the same region as
+   the application.
+2. If SES is in sandbox, request production access before sending to
+   unverified recipients.
+3. Set SES_FROM_EMAIL to the verified sender.
+4. Grant the EC2 role ses:SendEmail for the verified identity. The SAM template
+   separately asks for SES_FROM_EMAIL and SES identity ARN for Lambda.
+5. Test order status notifications and monitor SES/CloudWatch for send errors.
+   App-level persistent email retries are not currently configured.
+
+Step 9: Configure Google OAuth and application secrets
+------------------------------------------------------
+
+1. In Google Cloud Console, add the production callback:
+
+       https://<production-domain>/auth/google/callback
+
+2. Configure GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.
+3. Set ADMIN_EMAILS to the exact trusted verified account email addresses that
+   should receive admin access. Keep this list restricted.
+4. Generate FLASK_SECRET_KEY as a long random secret (at least 32 characters).
+5. Generate DATA_ENCRYPTION_KEY with:
+
+       py -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+
+   Keep a secure backup of DATA_ENCRYPTION_KEY. Changing or losing it can make
+   encrypted seller data unreadable.
+
+Step 10: Initialize or upgrade the database
+-------------------------------------------
+
+1. Set the production DATABASE_URL and required app environment variables.
+2. For a brand-new database, run once from the deployed app environment:
+
+       flask --app app init-db
+
+3. For an existing database, apply the migration(s) documented in README.md
+   before starting production traffic. For the earlier platform-fee schema,
+   apply migrations/001_platform_fees.sql once.
+4. Test /healthz and verify the app can read/write the database.
+5. If moving existing local uploads, make the source files accessible to the
+   production app and run:
+
+       flask --app app migrate-private-uploads-to-s3
+
+   Verify the copied objects before removing any old source files.
+
+Step 11: Deploy scheduled Lambda jobs using AWS SAM
+--------------------------------------------------
+
+1. Install and configure AWS CLI and AWS SAM CLI with an authorized deployment
+   identity.
+2. Review template.yaml. It creates the background Lambda, its EventBridge
+   schedules, and a 30-day Lambda log group. It does not create the rest of the
+   AWS stack.
+3. Ensure the Lambda subnets/security group can reach RDS, S3, Cashfree, and
+   SES as required.
+4. Build:
+
+       sam build --template-file template.yaml
+
+5. Deploy:
+
+       sam deploy --guided
+
+6. Provide the requested parameters:
+   - DatabaseUrl: production PostgreSQL TLS URL.
+   - FlaskSecretKey and DataEncryptionKey: same stable secrets used by app.
+   - CashfreeClientId and CashfreeClientSecret: matching credentials.
+   - CashfreeEnvironment: sandbox for staging; production only after approval.
+   - SiteUrl, S3BucketName, CloudFrontUrl, SesFromEmail, SesIdentityArn.
+   - PrivateSubnetIds and LambdaSecurityGroupId.
+   - S3KmsKeyId and StaticAssetVersion if applicable.
+7. Do not commit generated samconfig.toml if it contains sensitive deployment
+   values. Restrict access to deployment logs and stack permissions.
+8. Confirm the two schedules exist: payment/refund reconciliation every five
+   minutes and proof cleanup daily at 03:00 India time.
+
+Step 12: Register production webhooks and verify Cashfree
+---------------------------------------------------------
+
+1. Set the live Cashfree PG Client ID, Client Secret, CASHFREE_ENV=production,
+   and the account-approved CASHFREE_BUSINESS_TYPE in the EC2 application
+   environment. Configure the matching live values for Lambda.
+2. Set SITE_URL to the public HTTPS origin and COOKIE_SECURE=true.
+3. Register the production payment-success and refund-status webhook events
+   with Cashfree at:
+
+       https://<production-domain>/webhooks/cashfree
+
+4. Verify the Google OAuth callback and Cashfree return URLs use the correct
+   public HTTPS domain.
+5. Run a small controlled production payment only after sandbox acceptance,
+   Cashfree live-account approval, support procedures, and refund procedures
+   are ready.
+
+Step 13: Monitoring, recovery, and launch checks
+------------------------------------------------
+
+1. Install/configure CloudWatch Agent on EC2 to collect Gunicorn/system logs.
+   Lambda logs are sent to CloudWatch automatically.
+2. Set alarms for EC2 health, /healthz/load-balancer failures, Lambda errors,
+   RDS storage/connections, and relevant billing thresholds.
+3. Test an RDS backup restore process. Review S3 versioning/replication and
+   retention against the 15-day proof-deletion requirement.
+4. Confirm private S3 access, secure cookies, HTTPS, admin allowlist, webhook
+   signature verification, payment/refund idempotency, and seller settlement
+   approval.
+5. Test the recording upload, dispute retention exception, and scheduled
+   cleanup before launch. Confirm that no public CloudFront behavior exposes
+   private uploads.
+6. Document who handles payment disputes, refunds, suspected account
+   compromise, service outages, and data deletion requests.
+
+
+PART 3 - PRODUCTION ENVIRONMENT VARIABLE CHECKLIST
+==================================================
+
+Required by the production web app:
+
+APP_ENV=production
+SITE_URL=https://<production-domain>
+COOKIE_SECURE=true
+FLASK_SECRET_KEY=<long random secret>
+DATA_ENCRYPTION_KEY=<Fernet key>
+DATABASE_URL=postgresql+psycopg://USER:PASSWORD@HOST:5432/DB?sslmode=require
+AWS_REGION=<AWS region>
+S3_BUCKET=<private bucket name>
+SES_FROM_EMAIL=<verified SES sender>
+CLOUDFRONT_URL=https://<distribution-domain>
+GOOGLE_CLIENT_ID=<OAuth client ID>
+GOOGLE_CLIENT_SECRET=<OAuth client secret>
+ADMIN_EMAILS=<trusted admin addresses>
+CASHFREE_CLIENT_ID=<matching PG client ID>
+CASHFREE_CLIENT_SECRET=<matching PG client secret>
+CASHFREE_ENV=production
+CASHFREE_BUSINESS_TYPE=<value approved for Easy Split>
+
+Optional:
+
+S3_SSE_KMS_KEY_ID=<KMS key ID, only when using customer-managed KMS>
+STATIC_ASSET_VERSION=<release/cache-busting value>
+
+Do not use the development SQLite DATABASE_URL in production. Do not set AWS
+access keys when using EC2/Lambda IAM roles. The SAM Lambda has
+BACKGROUND_TASKS_ONLY=true and does not require Google OAuth, ADMIN_EMAILS, or
+CASHFREE_BUSINESS_TYPE, but it does require its configured database, app
+secrets, Cashfree PG credentials, S3, SES, and network access.
+
+
+FILES TO CONSULT
+================
+
+README.md                 Project setup and operational notes.
+.env.example              Local environment template; copy to .env for local use.
+template.yaml             SAM definition for scheduled Lambda jobs.
+payment/client.py         Cashfree PG/Easy Split API endpoint selection and calls.
+lambda_handler.py         Scheduled background task dispatcher.
+
+For production, keep secrets out of source control and restrict access to AWS
+IAM, deployment parameters, EC2 environment configuration, and CloudWatch logs.

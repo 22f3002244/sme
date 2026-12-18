@@ -32,10 +32,18 @@ def _local_path(key: str) -> Path:
     return path
 
 
+
 @lru_cache(maxsize=1)
 def _s3_client():
-    region = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")
-    return boto3.client("s3", region_name=region)
+    region = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "ap-south-1"
+    profile = os.getenv("AWS_PROFILE")
+
+    if profile:
+        session = boto3.Session(profile_name=profile, region_name=region)
+    else:
+        session = boto3.Session(region_name=region)
+
+    return session.client("s3")
 
 
 def put_private_object(key: str, content: bytes, content_type: str) -> None:

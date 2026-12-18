@@ -13,28 +13,42 @@ scheduled jobs, and CloudWatch logs.
    ```powershell
    py -m venv .venv
    .\.venv\Scripts\Activate.ps1
-   pip install -r requirements.txt
+   python -m pip install -r requirements.txt
    ```
 
-3. Copy `.env.example` to `.env` and set the application secrets,
+3. Copy `.env.example` to `.env` (`Copy-Item .env.example .env` in
+   PowerShell). Replace the placeholder application secrets and set
    `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `ADMIN_EMAILS`. Generate a
-   Fernet key with:
+   Flask session secret and a Fernet key with:
 
    ```powershell
+   py -c "import secrets; print(secrets.token_hex(32))"
    py -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
    ```
 
-   Keep this key backed up and private: losing or changing it makes stored UPI
-   data unreadable. Configure
-   `http://localhost:5000/auth/google/callback` as a Google OAuth redirect URI.
-4. Set Cashfree sandbox credentials and the `CASHFREE_BUSINESS_TYPE` value
-   provided for the Easy Split account. Do not use production credentials until
-   payment and seller settlement flows have been verified.
+   Put the generated values in `.env` as `FLASK_SECRET_KEY` and
+   `DATA_ENCRYPTION_KEY`, respectively. Keep the Fernet key backed up and
+   private: losing or changing it makes stored UPI data unreadable. For local
+   HTTP, keep `SITE_URL=http://localhost:5000` and
+   `COOKIE_SECURE=false`; secure-only cookies prevent the Google OAuth state
+   from being sent back to an HTTP localhost callback. In Google Cloud Console,
+   configure `http://localhost:5000/auth/google/callback` as an authorized
+   redirect URI for a Web application OAuth client.
+4. To test checkout and seller payouts, set Cashfree sandbox credentials and
+   the `CASHFREE_BUSINESS_TYPE` value provided for the Easy Split account. Do
+   not use production credentials locally. The app can start and Google sign-in
+   can be tested without Cashfree credentials, but payment flows need the
+   sandbox account configuration.
 5. Run the development app:
 
    ```powershell
-   flask --app app run --debug
+   python -m flask --app app run --debug
    ```
+
+   Open `http://localhost:5000`. Visit `/auth/google` to test sign-in; the
+   browser will return to the callback registered above. Stop the server with
+   Ctrl+C. The development app initializes its SQLite schema automatically on
+   startup.
 
 The database defaults to SQLite at `instance/sortmyentries.db`. Local uploads
 are stored under `instance/private`; configure `S3_BUCKET` to use S3 instead.
@@ -80,7 +94,9 @@ backfilled with zero fees so historical totals and payouts remain unchanged.
 - **SES:** Verify `SES_FROM_EMAIL` in the same AWS region and request production
   access if the account is still in the SES sandbox. The EC2 role needs
   `ses:SendEmail` for that identity. Order status emails respect each user's
-  email-notification preference.
+  email-notification preference. Account notification preferences are limited
+  to email and WhatsApp; WhatsApp delivery requires a provider integration and
+  is not currently enabled.
 - **Lambda:** `template.yaml` defines EventBridge schedules: payment/refund
   reconciliation every five minutes and proof cleanup daily at 03:00 India
   time. Build and deploy with AWS SAM:

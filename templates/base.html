@@ -4,19 +4,21 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>{% block title %}SortMyEntries{% endblock %}</title>
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600;700&family=DM+Mono:wght@500&display=swap">
   <link rel="stylesheet" href="{{ asset_url('style.css') }}">
 </head>
 <body>
 <header><div class="wrap">
   <a class="logo" href="/">SortMyEntries</a>
+  {% macro link(href, text) %}<a href="{{ href }}"{% if request.path == href %} aria-current="page"{% endif %}>{{ text }}</a>{% endmacro %}
   <nav>
-    <a href="/">Explore</a>
+    {{ link('/', 'Explore') }}
     {% if current_user %}
-      <a href="/sell.html">Sell</a><a href="/order.html">My orders</a><a href="/account.html">Account</a>
-      {% if current_user.role.value == "admin" %}<a href="/admin.html">Admin</a>{% endif %}
-      <form method="post" action="/logout" class="inline-form"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><button class="chip">Sign out</button></form>
+      {{ link('/sell.html', 'Sell') }}{{ link('/order.html', 'My orders') }}{{ link('/account.html', 'Account') }}
+      {% if current_user.role.value == "admin" %}{{ link('/admin.html', 'Admin') }}{% endif %}
     {% else %}
-      <a href="/login.html">Sign in</a>
+      {{ link('/login.html', 'Sign in') }}
     {% endif %}
   </nav>
 </div></header>
@@ -26,6 +28,7 @@
   {% endwith %}
   {% block content %}{% endblock %}
 </main>
-<footer class="wrap">SortMyEntries · Tickets and payments are subject to organiser rules and Cashfree availability.</footer>
+<footer class="wrap">SortMyEntries</footer>
+<script src="{{ asset_url('ui.js') }}" defer></script>
 </body>
 </html>

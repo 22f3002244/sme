@@ -11,7 +11,7 @@ from sqlalchemy import (BigInteger, CheckConstraint, DateTime, Enum, ForeignKey,
                         MetaData, String, Text, TypeDecorator, func, text)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
-MAX_MARKUP_PERCENT = 8
+MAX_MARKUP_PERCENT = 10
 
 
 class EncryptedText(TypeDecorator):

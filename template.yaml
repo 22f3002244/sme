@@ -64,7 +64,6 @@ Resources:
       Environment:
         Variables:
           APP_ENV: production
-          AWS_REGION: !Ref AWS::Region
           DATABASE_URL: !Ref DatabaseUrl
           FLASK_SECRET_KEY: !Ref FlaskSecretKey
           DATA_ENCRYPTION_KEY: !Ref DataEncryptionKey

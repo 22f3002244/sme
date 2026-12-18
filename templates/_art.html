@@ -1,0 +1,14 @@
+{# Generated poster art, one style per category. No image files needed. #}
+{% macro art(category) %}
+{%- set k = (category or 'movies')|string|lower -%}
+{%- set p = {'concerts':['#1b1464','#ff5c8a','#ffd1dc'],'cricket':['#06382c','#c8f04b','#f1ffd0'],'comedy':['#3b1206','#ff8a3d','#ffe0c2'],'movies':['#0b1020','#5b8cff','#d5e2ff'],'festivals':['#2a0a3d','#ffc247','#ff6f61']} -%}
+{%- if k not in p %}{% set k = 'movies' %}{% endif -%}
+{%- set bg, a, b = p[k] -%}
+<span class="art" aria-hidden="true"><svg viewBox="0 0 400 300" preserveAspectRatio="xMidYMid slice"><rect width="400" height="300" fill="{{ bg }}"/>
+{%- if k == 'concerts' %}{% for i in range(7) %}<circle cx="290" cy="330" r="{{ 40 + i * 42 }}" fill="none" stroke="{{ b if i % 2 else a }}" stroke-width="{{ 14 - i * 1.6 }}"/>{% endfor %}
+{%- elif k == 'cricket' %}<circle cx="270" cy="130" r="92" fill="{{ a }}"/><path d="M212 58Q290 130 212 202M328 58Q250 130 328 202" fill="none" stroke="{{ bg }}" stroke-width="7" stroke-dasharray="3 9"/><path d="M0 250Q200 190 400 250V300H0Z" fill="{{ b }}" opacity=".18"/>
+{%- elif k == 'comedy' %}<path d="M170 0H250L370 300H50Z" fill="{{ a }}" opacity=".85"/><ellipse cx="210" cy="300" rx="160" ry="38" fill="{{ b }}"/>
+{%- elif k == 'movies' %}{% for i in range(6) %}<path d="M-20 150L420 {{ -10 + i * 56 }}V{{ 18 + i * 56 }}Z" fill="{{ b if i % 2 else a }}" opacity="{{ 0.9 - i * 0.1 }}"/>{% endfor %}
+{%- else %}<circle cx="200" cy="200" r="110" fill="{{ a }}"/>{% for i in range(5) %}<rect x="0" y="{{ 200 + i * 22 }}" width="400" height="{{ 5 + i * 3 }}" fill="{{ bg }}"/>{% endfor %}<path d="M0 300L110 215L200 300L300 230L400 300Z" fill="{{ b }}"/>
+{%- endif %}</svg></span>
+{%- endmacro %}

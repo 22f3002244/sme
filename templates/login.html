@@ -1,10 +1,9 @@
 {% extends "base.html" %}
 {% block title %}Sign in · SortMyEntries{% endblock %}
 {% block content %}
-<section class="card" style="width:100%;max-width:480px;justify-self:center;text-align:center;padding:44px 32px">
+<section class="card center">
   <h1>Sign in to SortMyEntries</h1>
-  <p class="sub">Buy, sell and track tickets using your Google account. No passwords are stored here.</p>
+  <p class="hint">By continuing, you are indicating that you accept our Terms of Service and Privacy Policy.</p>
   <a class="btn" href="/auth/google">Continue with Google</a>
-  <p class="hint">Google OAuth must be configured by the site administrator before sign-in is available.</p>
 </section>
 {% endblock %}

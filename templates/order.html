@@ -8,7 +8,7 @@
     <div class="row between"><h2>{{ order.listing.event }}</h2><span class="tag {% if order.status == 'completed' %}ok{% elif order.status in ['disputed','refunded','cancelled'] %}bad{% else %}warn{% endif %}">{{ order.status|replace("_", " ")|title }}</span></div>
     <div class="cols">
       <div class="stack">
-        <dl><dt>Order</dt><dd class="mono">{{ order.id }}</dd><dt>When</dt><dd>{{ order.listing.date|replace("T", " ")|truncate(22, True, "") }}</dd>
+        <dl><dt>Order</dt><dd class="mono">{{ order.id }}</dd><dt>When</dt><dd>{{ order.listing.date_display }}</dd>
           <dt>Seat / quantity</dt><dd>{{ order.listing.seat }} × {{ order.listing.qty }}</dd>
           <dt>Ticket subtotal</dt><dd>{{ order.subtotal_paise|inr }}</dd>
           {% if order.is_buyer %}
@@ -26,28 +26,38 @@
         {% endfor %}</div>
       </div>
       <div class="stack">
+        {% set stage = {'pending_payment':0,'awaiting_transfer':1,'awaiting_confirmation':2,'payout_pending':3,'completed':4}.get(order.status) %}
+        {% if stage is not none %}
+        <ol class="steps">{% for name in ['Buyer payment','Seller transfers the ticket','Buyer confirms receipt','Seller settlement'] %}
+          <li class="{{ 'done' if loop.index0 < stage else 'now' if loop.index0 == stage else '' }}"><span class="dot">{{ '✓' if loop.index0 < stage else loop.index }}</span><div><b>{{ name }}</b></div></li>
+        {% endfor %}</ol>
+        {% endif %}
         {% if not order.is_buyer and order.status == 'awaiting_transfer' %}
-          <p>{{ order.listing.format|upper }} delivery: send the ticket using your booking app before the two-hour deadline.</p>
+          {% if order.listing.format == "Delivery via courier" %}
+            <p>Courier delivery: contact the buyer to arrange delivery and upload proof before the two-hour deadline.</p>
+          {% else %}
+            <p>In App transfer: send the ticket using your booking app before the two-hour deadline.</p>
+          {% endif %}
           <form method="post" action="/orders/{{ order.id }}/transferred" enctype="multipart/form-data" class="stack">
             <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
             <label>Transfer evidence (image, video, or PDF)<input type="file" name="proof" accept="image/*,video/*,.pdf" required></label>
             <button>Mark as transferred</button>
           </form>
         {% elif order.is_buyer and order.status == 'awaiting_confirmation' %}
-          <p>Check that the ticket is in your booking app and has the right event, date and seat. Do not confirm from a screenshot alone.</p>
+          <p>Check that you have received the ticket and it has the right event, date and seat. Do not confirm from a screenshot alone.</p>
           {% for proof in order.transfer_proofs %}<a href="/orders/{{ order.id }}/proofs/{{ proof.id }}">View seller transfer evidence</a>{% endfor %}
           <form method="post" action="/orders/{{ order.id }}/confirm"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><button>I received the ticket</button></form>
           <form method="post" action="/orders/{{ order.id }}/dispute" class="stack"><input type="hidden" name="_csrf" value="{{ csrf_token() }}">
             <label>Report a problem<textarea name="reason" required maxlength="1000"></textarea></label><button class="danger">Open dispute</button>
           </form>
         {% elif order.status == 'payout_pending' %}
-          <p>Buyer confirmed. Cashfree seller settlement is waiting for admin release.</p>
+          <p>Buyer confirmed. Seller settlement is waiting for admin release.</p>
         {% elif order.status == 'pending_payment' %}
-          <p>Waiting for Cashfree payment confirmation. This page updates after the verified payment webhook.</p>
+          <p>Waiting for payment confirmation. This page updates after the payment is verified.</p>
         {% elif order.status == 'disputed' %}
           <p>Payment is held while an admin reviews the dispute.</p>
         {% elif order.status == 'completed' %}
-          <p>Cashfree seller settlement has been confirmed.</p>
+          <p>Seller settlement has been confirmed.</p>
         {% else %}
           <p class="hint">No action is available for this order status.</p>
         {% endif %}

@@ -1,0 +1,140 @@
+
+import logging
+from datetime import timedelta
+
+import httpx
+from sqlalchemy import select
+
+from models import (
+    Dispute,
+    DisputeStatus,
+    Listing,
+    Order,
+    OrderStatus,
+    Payment,
+    PaymentStatus,
+    ProofRecording,
+    utcnow,
+    services,
+)
+from models.database import SessionLocal
+from notifications import send_order_update_emails
+from payment.client import Cashfree, CashfreeError
+from storage import delete_private_object
+
+
+log = logging.getLogger("sortmyentries.background_jobs")
+
+
+def process_payment_jobs():
+    gateway = Cashfree()
+    now = utcnow()
+    notification_order_ids = set()
+
+    with SessionLocal.begin() as db:
+        stale_ids = db.scalars(
+            select(Order.id).where(
+                Order.status == OrderStatus.PENDING_PAYMENT,
+                Order.created_at < now - timedelta(minutes=20),
+            ).with_for_update(skip_locked=True)
+        ).all()
+
+        overdue_ids = db.scalars(
+            select(Order.id).where(
+                Order.status == OrderStatus.AWAITING_TRANSFER,
+                Order.transfer_due_at < now,
+            ).with_for_update(skip_locked=True)
+        ).all()
+
+        services.cancel_unpaid_orders(db, timedelta(minutes=20))
+        services.refund_overdue_transfers(db)
+
+        payment_ids = db.scalars(
+            select(Payment.id).where(
+                Payment.status == PaymentStatus.REFUND_PENDING
+            )
+        ).all()
+
+        notification_order_ids.update(stale_ids)
+        notification_order_ids.update(overdue_ids)
+
+    for order_id in notification_order_ids:
+        send_order_update_emails(order_id)
+
+    processed_refunds = 0
+
+    for payment_id in payment_ids:
+        try:
+            notification_order_id = None
+
+            with SessionLocal.begin() as db:
+                payment = db.get(Payment, payment_id, with_for_update=True)
+
+                if payment and payment.status is PaymentStatus.REFUND_PENDING:
+                    result = gateway.refund(
+                        payment.order_id.hex,
+                        f"rf_{payment.id.hex}",
+                        payment.amount_paise,
+                    )
+
+                    if result.get("refund_status") == "SUCCESS":
+                        payment.status = PaymentStatus.REFUNDED
+
+                        if payment.order.status is OrderStatus.CANCELLED:
+                            payment.order.status = OrderStatus.REFUNDED
+
+                        notification_order_id = payment.order_id
+
+                        db.add(
+                            services.OrderEvent(
+                                order_id=payment.order_id,
+                                message="Cashfree refund completed.",
+                            )
+                        )
+
+            if notification_order_id:
+                processed_refunds += 1
+                send_order_update_emails(notification_order_id)
+
+        except (CashfreeError, httpx.HTTPError, ValueError):
+            log.exception("Cashfree refund failed for %s", payment_id)
+
+    return processed_refunds
+
+
+def purge_expired_recordings(db, now):
+    expired_proofs = db.scalars(
+        select(ProofRecording)
+        .join(Listing)
+        .where(Listing.event_at <= now - timedelta(days=15))
+    ).all()
+
+    deleted = 0
+
+    for proof in expired_proofs:
+        has_open_dispute = db.scalar(
+            select(Dispute.id)
+            .join(Order)
+            .where(
+                Order.listing_id == proof.listing_id,
+                Dispute.status == DisputeStatus.OPEN,
+            )
+            .limit(1)
+        )
+
+        if has_open_dispute:
+            continue
+
+        try:
+            delete_private_object(proof.storage_key)
+        except (OSError, ValueError):
+            log.exception(
+                "Could not purge expired proof recording %s",
+                proof.id,
+            )
+            continue
+
+        db.delete(proof)
+        deleted += 1
+
+    return deleted

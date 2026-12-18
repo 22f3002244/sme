@@ -2,7 +2,12 @@
 {% block title %}Admin console · SortMyEntries{% endblock %}
 {% block content %}
 <div><h1>Admin console</h1><p class="sub">Review booking proof, resolve disputes, and release seller settlement.</p></div>
-<section class="stack">
+<div class="row chips" id="tabs" hidden>
+  <button type="button" class="chip" data-tab="reviews">Verification ({{ reviews|length }})</button>
+  <button type="button" class="chip" data-tab="payouts">Payouts ({{ payouts|length }})</button>
+  <button type="button" class="chip" data-tab="disputes">Disputes ({{ disputes|length }})</button>
+</div>
+<section class="stack" data-panel="reviews">
   <h2>Listings for review</h2>
   {% for item in reviews %}
     <form class="card" method="post" action="/admin/listings/{{ item.id }}/review">
@@ -10,7 +15,7 @@
       <div class="row between"><h3>{{ item.listing.event }}</h3><span class="tag warn">In review</span></div>
       <div class="cols"><div class="stack">
         {% if item.proof %}<video controls playsinline src="/admin/proofs/{{ item.proof }}"></video>{% else %}<p class="note bad">No recording found.</p>{% endif %}
-        <dl><dt>Seller</dt><dd>{{ item.seller }}</dd><dt>Event date</dt><dd>{{ item.listing.date }}</dd>
+        <dl><dt>Seller</dt><dd>{{ item.seller }}</dd><dt>Event date</dt><dd>{{ item.listing.date_display }}</dd>
           <dt>Venue</dt><dd>{{ item.listing.venue }}, {{ item.listing.city }}</dd><dt>Seat</dt><dd>{{ item.listing.seat }} × {{ item.listing.qty }}</dd>
           <dt>Booking ID</dt><dd>{{ item.booking_ref }}</dd><dt>Paid per ticket</dt><dd>{{ item.listing.paid_paise|inr }}</dd>
           <dt>Listing price</dt><dd>{{ item.listing.price_paise|inr }} (+{{ item.listing.markup }}%)</dd></dl>
@@ -29,7 +34,7 @@
     </form>
   {% else %}<p class="note">No listings waiting for review.</p>{% endfor %}
 </section>
-<section class="stack">
+<section class="stack" data-panel="payouts">
   <h2>Seller payouts</h2>
   {% for item in payouts %}
     <div class="card"><h3>{{ item.listing.event }}</h3><dl>
@@ -41,17 +46,17 @@
       <dt>Seller net payout</dt><dd class="big">{{ item.amount|inr }}</dd>
     </dl>
       {% if not item.released %}
-        <form method="post" action="/admin/orders/{{ item.id }}/release"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><button>Release Cashfree settlement</button></form>
+        <form method="post" action="/admin/orders/{{ item.id }}/release"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><button>Release settlement</button></form>
       {% else %}
-        <p class="note ok">Settlement released for processing. Confirm only after verifying it in Cashfree.</p>
+        <p class="note ok">Settlement released for processing. Confirm only after verifying it.</p>
         <form method="post" action="/admin/orders/{{ item.id }}/paid" class="fields"><input type="hidden" name="_csrf" value="{{ csrf_token() }}">
-          <label>Actual Cashfree settlement reference / UTR<input name="utr" minlength="6" maxlength="64" required></label><button>Confirm payout received</button>
+          <label>Actual settlement reference / UTR<input name="utr" minlength="6" maxlength="64" required></label><button>Confirm payout received</button>
         </form>
       {% endif %}
     </div>
   {% else %}<p class="note">No payouts waiting.</p>{% endfor %}
 </section>
-<section class="stack">
+<section class="stack" data-panel="disputes">
   <h2>Open disputes</h2>
   {% for item in disputes %}
     <div class="card"><h3>{{ item.listing.event }}</h3><p>{{ item.reason }}</p><p>Amount at issue: {{ item.amount|inr }}</p>

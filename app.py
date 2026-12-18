@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 from zoneinfo import ZoneInfo
 
+
 from cryptography.fernet import Fernet
 from dotenv import load_dotenv
 
@@ -27,8 +28,9 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from werkzeug.utils import secure_filename
 
+from cities import INDIAN_CITIES
 from models import (Category, DeliveryFormat, Dispute, DisputeStatus, Listing, ListingStatus,
-                    Order, OrderStatus, Payment, PaymentStatus, ProofRecording,
+                    MAX_MARKUP_PERCENT, Order, OrderStatus, Payment, PaymentStatus, ProofRecording,
                     Role, TransferProof, User, utcnow)
 from models import services
 from models.database import SessionLocal, engine, init_db
@@ -38,6 +40,7 @@ from storage import (S3_BUCKET, delete_private_object, get_private_object,
                      local_private_path, private_object_exists, put_private_object,
                      upload_existing_local_object)
 
+from background_jobs import process_payment_jobs, purge_expired_recordings
 
 INSTANCE = ROOT / "instance"
 VIDEO_MIMES = {
@@ -50,6 +53,15 @@ VIDEO_MIMES = {
     ".webm": "video/webm",
 }
 IST = ZoneInfo("Asia/Kolkata")
+SELLER_DELIVERY_FORMATS = {
+    DeliveryFormat.APP_TRANSFER: "In App transfer",
+    DeliveryFormat.COURIER: "Delivery via courier",
+}
+DELIVERY_FORMAT_LABELS = {
+    **SELLER_DELIVERY_FORMATS,
+    DeliveryFormat.QR_FORWARD: "QR code forwarding",
+    DeliveryFormat.PDF: "PDF ticket",
+}
 log = logging.getLogger("sortmyentries")
 
 logging.basicConfig(
@@ -263,6 +275,11 @@ def public_listing(listing: Listing) -> dict:
     subtotal = listing.unit_price_paise * listing.quantity
     buyer_fee = services.percentage_fee(subtotal, services.BUYER_PLATFORM_FEE_PERCENT)
     seller_fee = services.percentage_fee(subtotal, services.SELLER_PLATFORM_FEE_PERCENT)
+    event_at = listing.event_at
+    if event_at.tzinfo is None:
+        event_at = event_at.replace(tzinfo=IST)
+    else:
+        event_at = event_at.astimezone(IST)
     return {
         "id": str(listing.id),
         "event": listing.event_name,
@@ -270,6 +287,7 @@ def public_listing(listing: Listing) -> dict:
         "city": listing.city,
         "venue": listing.venue,
         "date": listing.event_at.isoformat(),
+        "date_display": event_at.strftime("%d %b %Y, %I:%M %p"),
         "seat": listing.seat,
         "qty": listing.quantity,
         "paid_paise": listing.paid_unit_paise,
@@ -282,7 +300,7 @@ def public_listing(listing: Listing) -> dict:
         "seller_payout_paise": subtotal - seller_fee,
         "buyer_fee_percent": services.BUYER_PLATFORM_FEE_PERCENT,
         "seller_fee_percent": services.SELLER_PLATFORM_FEE_PERCENT,
-        "format": listing.delivery_format.value,
+        "format": DELIVERY_FORMAT_LABELS[listing.delivery_format],
         "seller": listing.seller.full_name,
         "status": listing.status.value,
     }
@@ -402,16 +420,24 @@ def submit_listing():
         delivery = DeliveryFormat(form.get("delivery_format", ""))
         quantity = int(form.get("quantity", ""))
         markup = int(form.get("markup_percent", ""))
-        event_at = datetime.fromisoformat(form.get("event_at", ""))
-        if event_at.tzinfo is None:
-            event_at = event_at.replace(tzinfo=IST)
+        event_time = form.get("event_time", "").strip().upper()
+        if not re.fullmatch(r"(0?[1-9]|1[0-2]):[0-5][0-9]\s?(AM|PM)", event_time):
+            raise ValueError
+        event_at = datetime.strptime(
+            f"{form.get('event_date', '')} {event_time}", "%Y-%m-%d %I:%M %p"
+        ).replace(tzinfo=IST)
     except (ValueError, TypeError):
-        abort(400, "Check the category, delivery format, quantity, markup, and event date.")
-    if not 1 <= quantity <= 6 or not 0 <= markup <= 8 or event_at <= utcnow():
-        abort(400, "Quantity must be 1–6, markup 0–8%, and the event date must be in the future.")
+        abort(400, "Check the category, delivery format, quantity, markup, and 12-hour event date and time.")
+    if delivery not in SELLER_DELIVERY_FORMATS:
+        abort(400, "Choose In App transfer or Delivery via courier.")
+    if not 1 <= quantity <= 6 or not 0 <= markup <= MAX_MARKUP_PERCENT or event_at <= utcnow():
+        abort(400, f"Quantity must be 1–6, markup 0–{MAX_MARKUP_PERCENT}%, and the event date must be in the future.")
     for field in ("event_name", "city", "venue", "seat", "booking_platform", "booking_ref", "verification_code"):
         if not form.get(field, "").strip():
             abort(400, f"{field.replace('_', ' ').capitalize()} is required.")
+    city = form["city"].strip()
+    if city not in INDIAN_CITIES:
+        abort(400, "Select a city from the list.")
     proof = request.files.get("proof")
     if not proof or not proof.filename or not proof.mimetype.startswith("video/"):
         abort(400, "Upload a video screen recording of the booking proof.")
@@ -433,7 +459,7 @@ def submit_listing():
         with SessionLocal.begin() as db:
             listing = Listing(
                 id=listing_id, seller_id=g.user.id, event_name=form["event_name"].strip()[:200],
-                category=category, city=form["city"].strip()[:80], venue=form["venue"].strip()[:200],
+                category=category, city=city, venue=form["venue"].strip()[:200],
                 event_at=event_at, seat=form["seat"].strip()[:120], quantity=quantity,
                 booking_platform=form["booking_platform"].strip()[:60],
                 booking_ref=form["booking_ref"].strip()[:100], delivery_format=delivery,
@@ -461,7 +487,9 @@ def submit_listing():
 def sell():
     code = "SM-" + str(uuid.uuid4().int % 9000 + 1000)
     return render_template("sell.html", verification_code=code,
-                           categories=list(Category), delivery_formats=list(DeliveryFormat))
+                           categories=list(Category),
+                           delivery_formats=SELLER_DELIVERY_FORMATS.items(),
+                           cities=INDIAN_CITIES)
 
 
 @app.post("/seller/payout-setup")
@@ -494,7 +522,7 @@ def account():
         user = db.get(User, g.user.id)
         listings = db.scalars(select(Listing).where(Listing.seller_id == user.id)
                               .order_by(Listing.created_at.desc())).all()
-    return render_template("account.html", user=user, listings=listings)
+    return render_template("account.html", user=user, listings=listings, cities=INDIAN_CITIES)
 
 
 @app.post("/account.html")
@@ -503,19 +531,20 @@ def update_account():
     phone = request.form.get("phone", "").strip()
     if phone and (len(re.sub(r"\D", "", phone)) < 10 or len(phone) > 20):
         abort(400, "Enter a valid mobile number.")
+    city = request.form.get("city", "").strip()
     with SessionLocal.begin() as db:
         user = db.get(User, g.user.id)
+        if city and city not in INDIAN_CITIES and city != user.city:
+            abort(400, "Select a city from the list.")
         next_upi = request.form.get("upi_id", "").strip()[:100] or None
         if user.cashfree_vendor_id and next_upi != user.upi_id:
             abort(400, "Contact support to change your UPI ID after Cashfree payout onboarding.")
         user.full_name = request.form.get("full_name", "").strip()[:120] or user.full_name
         user.phone = phone or None
-        user.city = request.form.get("city", "").strip()[:80] or None
+        user.city = city[:80] or None
         user.upi_id = next_upi
         user.notify_email = request.form.get("notify_email") == "on"
-        user.notify_sms = request.form.get("notify_sms") == "on"
         user.notify_whatsapp = request.form.get("notify_whatsapp") == "on"
-        user.notify_new_listings = request.form.get("notify_new_listings") == "on"
     flash("Account settings saved.", "ok")
     return redirect(url_for("account"))
 
@@ -891,69 +920,6 @@ def run_jobs():
     """Reconcile overdue orders and process pending refunds."""
     process_payment_jobs()
 
-
-def process_payment_jobs():
-    gateway = payment_gateway()
-    now = utcnow()
-    notification_order_ids = set()
-    with SessionLocal.begin() as db:
-        stale_ids = db.scalars(select(Order.id).where(
-            Order.status == OrderStatus.PENDING_PAYMENT,
-            Order.created_at < now - timedelta(minutes=20)
-        ).with_for_update(skip_locked=True)).all()
-        overdue_ids = db.scalars(select(Order.id).where(
-            Order.status == OrderStatus.AWAITING_TRANSFER,
-            Order.transfer_due_at < now
-        ).with_for_update(skip_locked=True)).all()
-        services.cancel_unpaid_orders(db, timedelta(minutes=20))
-        services.refund_overdue_transfers(db)
-        payment_ids = db.scalars(select(Payment.id).where(
-            Payment.status == PaymentStatus.REFUND_PENDING)).all()
-        notification_order_ids.update(stale_ids)
-        notification_order_ids.update(overdue_ids)
-    for order_id in notification_order_ids:
-        send_order_update_emails(order_id)
-    processed_refunds = 0
-    for payment_id in payment_ids:
-        try:
-            notification_order_id = None
-            with SessionLocal.begin() as db:
-                payment = db.get(Payment, payment_id, with_for_update=True)
-                if payment and payment.status is PaymentStatus.REFUND_PENDING:
-                    result = gateway.refund(payment.order_id.hex, f"rf_{payment.id.hex}",
-                                           payment.amount_paise)
-                    if result.get("refund_status") == "SUCCESS":
-                        payment.status = PaymentStatus.REFUNDED
-                        if payment.order.status is OrderStatus.CANCELLED:
-                            payment.order.status = OrderStatus.REFUNDED
-                        notification_order_id = payment.order_id
-                        db.add(services.OrderEvent(order_id=payment.order_id,
-                                                   message="Cashfree refund completed."))
-            if notification_order_id:
-                processed_refunds += 1
-                send_order_update_emails(notification_order_id)
-        except (CashfreeError, httpx.HTTPError, ValueError):
-            log.exception("Cashfree refund failed for %s", payment_id)
-    return processed_refunds
-
-
-def purge_expired_recordings(db, now):
-    expired_proofs = db.scalars(select(ProofRecording).join(Listing).where(
-        Listing.event_at <= now - timedelta(days=15))).all()
-    deleted = 0
-    for proof in expired_proofs:
-        has_open_dispute = db.scalar(select(Dispute.id).join(Order).where(
-            Order.listing_id == proof.listing_id, Dispute.status == DisputeStatus.OPEN).limit(1))
-        if has_open_dispute:
-            continue
-        try:
-            delete_private_object(proof.storage_key)
-        except (OSError, ValueError):
-            log.exception("Could not purge expired proof recording %s", proof.id)
-            continue
-        db.delete(proof)
-        deleted += 1
-    return deleted
 
 
 @app.cli.command("migrate-private-uploads-to-s3")

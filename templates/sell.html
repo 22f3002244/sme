@@ -4,18 +4,20 @@
 <div><h1>Sell a ticket</h1><p class="sub">Submit your ticket details and a booking screen recording. Listings are held for review before publication.</p></div>
 <form method="post" action="/sell.html" enctype="multipart/form-data" class="stack">
   <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
-  <section class="card"><h2>Ticket details</h2><div class="fields">
+  <section class="card"><h2>1. Ticket details</h2><div class="fields">
     <label>Event name<input name="event_name" maxlength="200" required></label>
     <label>Category<select name="category" required>{% for category in categories %}<option value="{{ category.value }}">{{ category.value|title }}</option>{% endfor %}</select></label>
-    <label>Date and time<input name="event_at" type="datetime-local" required></label>
-    <label>City<input name="city" maxlength="80" required></label><label>Venue<input name="venue" maxlength="200" required></label>
+    <label>Event date<input name="event_date" type="date" required></label>
+    <label>Event time (12-hour)<input name="event_time" type="text" inputmode="numeric" placeholder="07:30 PM" pattern="(0?[1-9]|1[0-2]):[0-5][0-9] ?(AM|PM)" required><small>Enter time as hh:mm AM or PM.</small></label>
+    <label>City<select name="city" required><option value="" disabled selected>Select a city</option>{% for city in cities %}<option value="{{ city }}">{{ city }}</option>{% endfor %}</select></label>
+    <label>Venue<input name="venue" maxlength="200" required></label>
     <label>Seat or section<input name="seat" maxlength="120" required></label>
     <label>Number of tickets<input name="quantity" type="number" min="1" max="6" value="1" required></label>
     <label>Booked on<input name="booking_platform" maxlength="60" required placeholder="BookMyShow, District, etc."></label>
     <label>Booking ID<input name="booking_ref" maxlength="100" required></label>
-    <label>Delivery format<select name="delivery_format" required>{% for fmt in delivery_formats %}<option value="{{ fmt.value }}">{{ fmt.value|replace("_", " ")|title }}</option>{% endfor %}</select></label>
+    <label>Delivery format<select name="delivery_format" required>{% for fmt, label in delivery_formats %}<option value="{{ fmt.value }}">{{ label }}</option>{% endfor %}</select></label>
   </div></section>
-  <section class="card"><h2>Booking proof</h2>
+  <section class="card"><h2>2. Booking proof</h2>
     <p>Show this one-time code while recording your booking history. Do not open or reveal the ticket QR/barcode.</p>
     <div class="code">{{ verification_code }}</div><input type="hidden" name="verification_code" value="{{ verification_code }}">
     <ul><li>Show the account name or phone, event, date, seat, booking ID and price paid.</li><li>Do not show any QR code or barcode.</li></ul>
@@ -29,22 +31,22 @@
     <video id="proof-preview" controls playsinline hidden></video>
     <button type="button" id="remove-proof" class="danger" hidden>Remove recording</button>
   </section>
-  <section class="card"><h2>Price</h2><div class="fields">
+  <section class="card"><h2>3. Price</h2><div class="fields">
     <label>Price paid per ticket (₹)<input name="paid_unit_rupees" type="number" min="1" step="0.01" required></label>
-    <label>Markup (%)<input name="markup_percent" type="number" min="0" max="8" value="5" required></label>
+    <label>Markup (%)<input name="markup_percent" type="number" min="0" max="10" value="5" required></label>
   </div>
-    <p class="hint">The backend calculates the listed price and enforces the 8% maximum.</p>
-    <p class="hint">After buyer confirmation, the seller receives the ticket subtotal minus a 3% platform commission. Buyers also pay a 5% platform fee at checkout.</p>
+    <p class="hint">The backend calculates the listed price and enforces the 10% maximum.</p>
+    <p class="hint">After buyer confirmation, you will receive your payout after deducting a 3% platform fee.</p>
     <label class="check"><input type="checkbox" required><span>I own this ticket, its terms allow transfer, and it is not listed elsewhere.</span></label>
-    <button>Submit for review</button>
+    <div><button>Submit for review</button></div>
   </section>
 </form>
 <section class="card">
-  <h2>Cashfree seller payout setup</h2>
-  <p class="hint">Complete seller verification before your listing can be approved. Your account needs a phone number and UPI ID.</p>
+  <h2>Seller payout setup</h2>
+  <p class="hint">Complete your verification before your listing can be approved.</p>
   <form method="post" action="/seller/payout-setup" class="fields">
     <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
-    <label>PAN<input name="pan" maxlength="10" pattern="[A-Za-z]{5}[0-9]{4}[A-Za-z]" required></label><button>Set up Cashfree payouts</button>
+    <label>PAN<input name="pan" maxlength="10" pattern="[A-Za-z]{5}[0-9]{4}[A-Za-z]" required></label><button>Set up seller payouts</button>
   </form>
 </section>
 <script src="{{ asset_url('sell.js') }}" defer></script>

@@ -63,10 +63,20 @@ For a fresh database, initialize the schema explicitly with
 When upgrading an existing PostgreSQL database, apply the migrations in order
 before restarting. `migrations/004_availability_and_dispute_proofs.sql` adds the
 seller-availability order status and private proof ownership/type metadata.
+`migrations/005_sport_category.sql` replaces the Cricket category with Sport.
+`migrations/006_seller_quote_event_time.sql` adds the seller-supplied event time
+to quotes; buyers provide only the event date.
+`migrations/007_admin_controls.sql` adds seller approval/suspension controls and
+admin/operations audit tables.
 For an existing reverse-marketplace SQLite database, run
 `python migrations/004_availability_and_dispute_proofs_sqlite.py` with
-`DATABASE_URL` pointing to that database. The SQLite migration checks the order
-table layout before changing it.
+`DATABASE_URL` pointing to that database. The migration upgrades empty legacy
+listing-based order/proof tables; it stops without changes if those legacy tables
+contain records that cannot be mapped safely to buyer asks and seller quotes.
+Then run `python migrations/005_sport_category_sqlite.py` to migrate the ask
+category constraint and any existing cricket asks, followed by
+`python migrations/006_seller_quote_event_time_sqlite.py` and
+`python migrations/007_admin_controls_sqlite.py`.
 
 ## AWS production deployment
 

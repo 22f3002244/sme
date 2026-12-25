@@ -1,4 +1,5 @@
 from .models import (
+    AdminAuditLog,
     AskStatus,
     Base,
     BuyerAsk,
@@ -10,6 +11,7 @@ from .models import (
     Order,
     OrderEvent,
     OrderStatus,
+    OperationalEvent,
     Payment,
     PaymentStatus,
     Payout,
@@ -27,8 +29,8 @@ from .models import (
 )
 
 __all__ = [
-    "AskStatus", "Base", "BuyerAsk", "Category", "DeliveryFormat", "Dispute",
-    "DisputeStatus", "MAX_MARKUP_PERCENT", "Order", "OrderEvent", "OrderStatus",
+    "AdminAuditLog", "AskStatus", "Base", "BuyerAsk", "Category", "DeliveryFormat", "Dispute",
+    "DisputeStatus", "MAX_MARKUP_PERCENT", "Order", "OrderEvent", "OrderStatus", "OperationalEvent",
     "Payment", "PaymentStatus", "Payout", "PayoutStatus", "PorterBooking",
     "ProofKind", "ProofRecording", "ProofUploader", "QuoteStatus", "Role",
     "SellerQuote", "TransferProof",

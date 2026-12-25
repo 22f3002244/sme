@@ -1,4 +1,4 @@
-INDIAN_CITIES = (
+INDIAN_CITIES = tuple(sorted((
     "Mumbai",
     "Pune",
     "Nagpur",
@@ -151,4 +151,4 @@ INDIAN_CITIES = (
     "Puducherry",
     "Jammu",
     "Srinagar",
-)
+)))

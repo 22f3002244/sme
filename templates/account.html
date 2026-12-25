@@ -10,12 +10,13 @@
         <label>Full name<input name="full_name" value="{{ user.full_name }}" maxlength="120" required></label>
         <label>Email<input value="{{ user.email }}" type="email" disabled></label>
         <label>Mobile<input name="phone" type="tel" value="{{ user.phone or '' }}"></label>
-        <label>City<select name="city"><option value="">Select a city</option>
+        <label>City<select name="city" data-city-select><option value="">Select a city</option>
           {% if user.city and user.city not in cities %}<option value="{{ user.city }}" selected>{{ user.city }} (current)</option>{% endif %}
-          {% for city in cities %}<option value="{{ city }}" {% if user.city == city %}selected{% endif %}>{{ city }}</option>{% endfor %}
+          {% for city in cities %}<option value="{{ city }}" {% if user.city == city %}selected{% endif %}>{{ city }}</option>{% endfor %}<option value="__other__">Other</option>
         </select></label>
+        <label data-city-other hidden>Enter city<input name="other_city" maxlength="80" autocomplete="address-level2"></label>
         <label>UPI ID<input name="upi_id" value="{{ user.upi_id or '' }}" maxlength="100"></label>
-      </div><p class="hint">A phone number, UPI ID, and PAN verification are required for verified sellers.</p></section>
+      </div><p class="hint">A phone number, UPI ID, Cashfree payout setup, and admin approval are required for seller access.</p></section>
       <section class="card"><h2>Notifications</h2><p class="hint">Email order updates are sent through SES when configured.</p>
         <label class="check"><input type="checkbox" name="notify_email" {% if user.notify_email %}checked{% endif %}>Email order updates</label>
         <label class="check"><input type="checkbox" name="notify_whatsapp" {% if user.notify_whatsapp %}checked{% endif %}>WhatsApp updates</label>
@@ -52,7 +53,11 @@
   </div>
   <aside class="stack">
     <section class="card"><h2>Signed in</h2><p class="hint">{{ user.email }}</p>
-      <p class="hint">{% if user.is_verified_seller %}<span class="tag ok">Verified seller</span>{% else %}<span class="tag warn">Seller verification pending</span>{% endif %}</p>
+      <p class="hint">
+        {% if user.is_verified_seller %}<span class="tag ok">Verified seller</span>
+        {% elif user.is_seller_ready %}<span class="tag warn">Awaiting admin approval</span>
+        {% else %}<span class="tag warn">Seller setup incomplete</span>{% endif %}
+      </p>
       <a class="btn ghost" href="/ask.html">Post an ask</a>
       <a class="btn ghost" href="/sell.html">Quote asks</a>
       <a class="btn ghost" href="/order.html">My orders</a>

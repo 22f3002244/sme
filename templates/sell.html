@@ -22,6 +22,8 @@
   <h2>Seller verification &amp; payout setup</h2>
   {% if current_user.is_verified_seller %}
     <p class="note ok">Your seller account is verified and ready to submit quotes.</p>
+  {% elif current_user.is_seller_ready %}
+    <p class="note warn">Your setup is complete and waiting for admin approval before you can submit quotes.</p>
   {% else %}
     <p class="hint">Add your mobile number and UPI ID in <a href="/account.html">Account settings</a>, then complete PAN verification for Cashfree payouts.</p>
     <form method="post" action="/seller/payout-setup" class="fields">

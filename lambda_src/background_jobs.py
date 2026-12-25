@@ -27,6 +27,26 @@ log = logging.getLogger("sortmyentries.background_jobs")
 
 
 def process_payment_jobs():
+    try:
+        processed_refunds, failed_refunds, refund_count = _process_payment_jobs()
+    except Exception:
+        with SessionLocal.begin() as db:
+            services.record_operational_event(
+                db, "payment_reconciliation", "failed",
+                "Payment reconciliation failed; see application logs.",
+            )
+        raise
+    status = "partial_failure" if failed_refunds else "success"
+    with SessionLocal.begin() as db:
+        services.record_operational_event(
+            db, "payment_reconciliation", status,
+            f"{processed_refunds} refunds completed; {failed_refunds} failed attempts; "
+            f"{refund_count} pending refunds checked.",
+        )
+    return processed_refunds
+
+
+def _process_payment_jobs():
     gateway = Cashfree()
     now = utcnow()
     notification_order_ids = set()
@@ -71,6 +91,7 @@ def process_payment_jobs():
         send_order_update_emails(order_id)
 
     processed_refunds = 0
+    failed_refunds = 0
 
     for payment_id in payment_ids:
         try:
@@ -106,9 +127,10 @@ def process_payment_jobs():
                 send_order_update_emails(notification_order_id)
 
         except (CashfreeError, httpx.HTTPError, ValueError):
+            failed_refunds += 1
             log.exception("Cashfree refund failed for %s", payment_id)
 
-    return processed_refunds
+    return processed_refunds, failed_refunds, len(payment_ids)
 
 def purge_expired_recordings(db, now):
     expired_proofs = db.scalars(

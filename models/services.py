@@ -4,20 +4,24 @@
 Callers must take user ids from the signed-in session, never from the request body.
 """
 import os
-from datetime import timedelta
+from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from models import (
+    AdminAuditLog,
     AskStatus,
     BuyerAsk,
     DeliveryFormat,
     Dispute,
     DisputeStatus,
+    PaymentStatus,
     MAX_MARKUP_PERCENT,
     Order,
     OrderEvent,
     OrderStatus,
+    OperationalEvent,
     Payment,
     PaymentStatus,
     Payout,
@@ -34,6 +38,7 @@ TRANSFER_WINDOW = timedelta(hours=2)
 BUYER_PLATFORM_FEE_PERCENT = 5
 SELLER_PLATFORM_FEE_PERCENT = 3
 DEFAULT_PORTER_DELIVERY_FEE_PAISE = 15000  # ₹150
+IST = ZoneInfo("Asia/Kolkata")
 
 
 def porter_delivery_fee_paise() -> int:
@@ -81,11 +86,43 @@ def _log(s, order, message, actor_id=None):
     s.add(OrderEvent(order_id=order.id, actor_id=actor_id, message=message))
 
 
+def audit_admin_action(s, admin_id, action, target_type, target_id, reason):
+    normalized_reason = (reason or "").strip()
+    _require(bool(normalized_reason), "An administrative action reason is required")
+    s.add(AdminAuditLog(
+        admin_id=admin_id,
+        action=action,
+        target_type=target_type,
+        target_id=str(target_id),
+        reason=normalized_reason[:1000],
+    ))
+
+
+def record_operational_event(s, source, status, summary, reference=None):
+    s.add(OperationalEvent(
+        source=source[:40],
+        status=status[:20],
+        summary=summary[:500],
+        reference=reference[:120] if reference else None,
+    ))
+
+
+def _ist_datetime(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=IST)
+    return value.astimezone(IST)
+
+
 def create_ask(s, buyer_id, event_name: str, category, city: str, venue: str,
                event_at, ticket_category: str, quantity: int, budget_unit_paise: int) -> BuyerAsk:
+    buyer = _lock(s, User, buyer_id)
+    _require(not buyer.is_suspended, "Suspended users cannot post asks")
     _require(1 <= quantity <= 6, "Quantity must be between 1 and 6")
     _require(budget_unit_paise > 0, "Budget per ticket must be positive")
-    _require(event_at > utcnow(), "Event date must be in the future")
+    event_date = _ist_datetime(event_at).date()
+    _require(event_date >= utcnow().astimezone(IST).date(),
+             "Event date must be today or in the future")
+    _require("," not in ticket_category, "Enter one ticket category only")
     ask = BuyerAsk(
         buyer_id=buyer_id,
         event_name=event_name.strip()[:200],
@@ -104,8 +141,9 @@ def create_ask(s, buyer_id, event_name: str, category, city: str, venue: str,
 
 
 def cancel_ask(s, ask_id, buyer_id):
+    buyer = _lock(s, User, buyer_id)
     ask = _lock(s, BuyerAsk, ask_id)
-    _require(ask.buyer_id == buyer_id, "Not your ask")
+    _require(ask.buyer_id == buyer.id, "Not your ask")
     _require(ask.status is AskStatus.OPEN, "Only open asks can be cancelled")
     ask.status = AskStatus.CANCELLED
     pending = s.scalars(select(SellerQuote).where(
@@ -119,13 +157,18 @@ def cancel_ask(s, ask_id, buyer_id):
 def submit_quote(s, ask_id, seller_id, ticket_type: str, quantity: int,
                  booking_platform: str, booking_ref: str, delivery_format: DeliveryFormat,
                  paid_unit_paise: int, markup_percent: int, verification_code: str,
-                 masking_confirmed: bool, quote_id=None) -> SellerQuote:
+                 masking_confirmed: bool, event_time: time, quote_id=None) -> SellerQuote:
+    seller = _lock(s, User, seller_id)
     ask = _lock(s, BuyerAsk, ask_id)
     _require(ask.status is AskStatus.OPEN, "This ask is no longer accepting quotes")
+    _require(isinstance(event_time, time) and event_time.tzinfo is None,
+             "Enter a valid event time")
+    ask_date = _ist_datetime(ask.event_at).date()
+    quote_event_at = datetime.combine(ask_date, event_time, tzinfo=IST)
+    _require(quote_event_at > utcnow(), "Event time must be in the future")
     _require(ask.buyer_id != seller_id, "You cannot quote on your own ask")
-    seller = s.get(User, seller_id)
     _require(seller and seller.is_verified_seller,
-             "Complete phone, UPI, and Cashfree seller verification before quoting")
+             "Complete seller setup and receive admin approval before quoting")
     _require(masking_confirmed,
              "Confirm that QR codes, barcodes, booking IDs, name, phone, and email are masked")
     _require(1 <= quantity <= ask.quantity, f"Quantity must be between 1 and {ask.quantity}")
@@ -140,6 +183,7 @@ def submit_quote(s, ask_id, seller_id, ticket_type: str, quantity: int,
         ask_id=ask.id,
         seller_id=seller_id,
         event_name=ask.event_name,
+        event_time=event_time,
         ticket_type=ticket_type.strip()[:120],
         quantity=quantity,
         booking_platform=booking_platform.strip()[:60],
@@ -158,22 +202,32 @@ def submit_quote(s, ask_id, seller_id, ticket_type: str, quantity: int,
 
 
 def reject_quote(s, quote_id, buyer_id, reason: str | None = None):
+    quote_ref = s.get(SellerQuote, quote_id)
+    _require(quote_ref is not None, "Quote not found")
+    buyer = _lock(s, User, buyer_id)
+    ask = _lock(s, BuyerAsk, quote_ref.ask_id)
     quote = _lock(s, SellerQuote, quote_id)
-    ask = _lock(s, BuyerAsk, quote.ask_id)
-    _require(ask.buyer_id == buyer_id, "Only the buyer can reject quotes on this ask")
+    _require(ask.buyer_id == buyer.id, "Only the buyer can reject quotes on this ask")
     _require(quote.status is QuoteStatus.PENDING, "Quote is not pending")
     quote.status = QuoteStatus.REJECTED
     quote.rejection_reason = (reason or "").strip()[:1000] or None
 
 
 def accept_quote(s, quote_id, buyer_id, transfer_to: str, delivery_address: str | None = None) -> Order:
+    quote_ref = s.get(SellerQuote, quote_id)
+    _require(quote_ref is not None, "Quote not found")
+    user_ids = sorted({buyer_id, quote_ref.seller_id}, key=lambda user_id: user_id.hex)
+    users = {user_id: _lock(s, User, user_id) for user_id in user_ids}
+    buyer = users[buyer_id]
+    seller = users[quote_ref.seller_id]
+    _require(not buyer.is_suspended, "Suspended users cannot accept quotes")
+    ask = _lock(s, BuyerAsk, quote_ref.ask_id)
     quote = _lock(s, SellerQuote, quote_id)
-    ask = _lock(s, BuyerAsk, quote.ask_id)
-    _require(ask.buyer_id == buyer_id, "Only the buyer who posted this ask can accept a quote")
+    _require(ask.buyer_id == buyer.id, "Only the buyer who posted this ask can accept a quote")
     _require(ask.status is AskStatus.OPEN, "This ask is already locked or closed")
     _require(quote.status is QuoteStatus.PENDING, "This quote is no longer available")
     _require(quote.seller_id != buyer_id, "You cannot buy your own ticket")
-    _require(quote.seller.is_verified_seller, "Seller verification / payout setup is incomplete")
+    _require(seller.is_verified_seller, "Seller is not approved to quote")
     active_recordings = [r for r in quote.recordings if r.purged_at is None]
     _require(active_recordings, "Quote has no active booking proof recording")
 
@@ -221,6 +275,35 @@ def release_deal(s, order: Order, reason: str, actor_id=None):
     order.quote.rejection_reason = reason
     order.ask.status = AskStatus.OPEN
     _log(s, order, reason, actor_id)
+
+
+def admin_cancel_order(s, order_id, admin_id, reason: str):
+    _admin(s, admin_id)
+    order = _lock(s, Order, order_id)
+    _require(order.status in (
+        OrderStatus.AWAITING_AVAILABILITY,
+        OrderStatus.PENDING_PAYMENT,
+    ), "Only unpaid orders can be cancelled by an admin")
+    release_deal(s, order, f"Cancelled by admin: {reason.strip()[:900]}", admin_id)
+    audit_admin_action(s, admin_id, "order_cancelled", "order", order.id, reason)
+
+
+def admin_refund_order(s, order_id, admin_id, reason: str):
+    _admin(s, admin_id)
+    order = _lock(s, Order, order_id)
+    _require(order.status in (
+        OrderStatus.AWAITING_TRANSFER,
+        OrderStatus.AWAITING_CONFIRMATION,
+    ), "Only delivered-in-progress orders can be manually refunded")
+    _require(order.payment and order.payment.status is PaymentStatus.HELD,
+             "The order has no held payment to refund")
+    _require(order.payout is None, "A payout is already queued for this order")
+    order.status = OrderStatus.REFUNDED
+    order.quote.status = QuoteStatus.REJECTED
+    order.ask.status = AskStatus.OPEN
+    order.payment.status = PaymentStatus.REFUND_PENDING
+    _log(s, order, f"Admin queued buyer refund: {reason.strip()[:900]}", admin_id)
+    audit_admin_action(s, admin_id, "buyer_refund_queued", "order", order.id, reason)
 
 
 def confirm_availability(s, order_id, seller_id):
@@ -287,7 +370,7 @@ def mark_transferred(s, order_id, seller_id):
 
 def _queue_payout(s, order):
     seller = order.quote.seller
-    _require(seller.is_verified_seller, "Seller payout setup is incomplete")
+    _require(seller.is_seller_ready, "Seller payout setup is incomplete")
     order.status = OrderStatus.PAYOUT_PENDING
     s.add(Payout(order_id=order.id, seller_id=seller.id,
                  amount_paise=order.subtotal_paise - order.seller_fee_paise, upi_id=seller.upi_id))
@@ -304,7 +387,7 @@ def confirm_receipt(s, order_id, buyer_id):
     _log(s, order, "Buyer confirmed entry at the venue. Seller payout queued.", buyer_id)
 
 
-def issue_payout(s, order_id, admin_id, utr: str):
+def issue_payout(s, order_id, admin_id, utr: str, reason: str):
     _admin(s, admin_id)
     order = _lock(s, Order, order_id)
     _require(order.status is OrderStatus.PAYOUT_PENDING, "No payout pending")
@@ -314,6 +397,7 @@ def issue_payout(s, order_id, admin_id, utr: str):
     order.status, order.quote.status = OrderStatus.COMPLETED, QuoteStatus.SOLD
     order.ask.status = AskStatus.FULFILLED
     _log(s, order, f"Payment issued to seller. Ref {utr}", admin_id)
+    audit_admin_action(s, admin_id, "payout_confirmed", "order", order.id, reason)
 
 
 def open_dispute(s, order_id, buyer_id, reason: str):
@@ -346,6 +430,121 @@ def resolve_dispute(s, dispute_id, admin_id, refund_buyer: bool, note: str):
     else:
         _queue_payout(s, order)
         _log(s, order, f"Dispute closed for seller: {note}", admin_id)
+    audit_admin_action(
+        s, admin_id,
+        "dispute_refunded" if refund_buyer else "dispute_approved_for_seller",
+        "dispute", dispute.id, note,
+    )
+
+
+def admin_approve_seller(s, user_id, admin_id, approved: bool, reason: str):
+    _admin(s, admin_id)
+    user = _lock(s, User, user_id)
+    _require(user.id != admin_id and user.role is not Role.ADMIN,
+             "Admin accounts cannot be modified from this console")
+    if approved:
+        _require(user.is_seller_ready, "Seller must complete setup before approval")
+        _require(not user.is_suspended, "Unsuspend the account before approving seller access")
+        _require(not user.seller_approved, "Seller is already approved")
+        user.seller_approved = True
+    else:
+        _require(user.seller_approved, "Seller is not approved")
+        user.seller_approved = False
+        pending = s.scalars(select(SellerQuote).where(
+            SellerQuote.seller_id == user.id,
+            SellerQuote.status == QuoteStatus.PENDING,
+        ).with_for_update()).all()
+        for quote in pending:
+            quote.status = QuoteStatus.REJECTED
+            quote.rejection_reason = f"Seller approval revoked: {reason.strip()[:900]}"
+    audit_admin_action(
+        s, admin_id,
+        "seller_approved" if approved else "seller_approval_revoked",
+        "user", user.id, reason,
+    )
+
+
+def admin_set_user_suspension(s, user_id, admin_id, suspended: bool, reason: str):
+    _admin(s, admin_id)
+    user = _lock(s, User, user_id)
+    _require(user.id != admin_id and user.role is not Role.ADMIN,
+             "Admin accounts cannot be modified from this console")
+    _require(user.is_suspended is not suspended,
+             "Account is already in the requested state")
+    if suspended:
+        active_statuses = (
+            OrderStatus.AWAITING_AVAILABILITY,
+            OrderStatus.PENDING_PAYMENT,
+            OrderStatus.AWAITING_TRANSFER,
+            OrderStatus.AWAITING_CONFIRMATION,
+            OrderStatus.DISPUTED,
+            OrderStatus.PAYOUT_PENDING,
+        )
+        active_order = s.scalar(select(Order.id).outerjoin(
+            SellerQuote, Order.quote_id == SellerQuote.id
+        ).where(
+            or_(Order.buyer_id == user.id, SellerQuote.seller_id == user.id),
+            Order.status.in_(active_statuses),
+        ).limit(1))
+        _require(active_order is None,
+                 "Complete or resolve this user's active orders before suspension")
+        user.is_suspended = True
+        user.seller_approved = False
+        pending_quotes = s.scalars(select(SellerQuote).where(
+            SellerQuote.seller_id == user.id,
+            SellerQuote.status == QuoteStatus.PENDING,
+        ).with_for_update()).all()
+        for quote in pending_quotes:
+            quote.status = QuoteStatus.REJECTED
+            quote.rejection_reason = f"Seller account suspended: {reason.strip()[:900]}"
+        open_asks = s.scalars(select(BuyerAsk).where(
+            BuyerAsk.buyer_id == user.id,
+            BuyerAsk.status == AskStatus.OPEN,
+        ).with_for_update()).all()
+        for ask in open_asks:
+            ask.status = AskStatus.CANCELLED
+            pending = s.scalars(select(SellerQuote).where(
+                SellerQuote.ask_id == ask.id,
+                SellerQuote.status == QuoteStatus.PENDING,
+            ).with_for_update()).all()
+            for quote in pending:
+                quote.status = QuoteStatus.REJECTED
+                quote.rejection_reason = f"Buyer account suspended: {reason.strip()[:900]}"
+    else:
+        user.is_suspended = False
+    audit_admin_action(
+        s, admin_id,
+        "user_suspended" if suspended else "user_restored",
+        "user", user.id, reason,
+    )
+
+
+def admin_cancel_ask(s, ask_id, admin_id, reason: str):
+    _admin(s, admin_id)
+    ask = _lock(s, BuyerAsk, ask_id)
+    _require(ask.status is AskStatus.OPEN, "Only open asks can be closed")
+    ask.status = AskStatus.CANCELLED
+    pending = s.scalars(select(SellerQuote).where(
+        SellerQuote.ask_id == ask.id,
+        SellerQuote.status == QuoteStatus.PENDING,
+    ).with_for_update()).all()
+    for quote in pending:
+        quote.status = QuoteStatus.REJECTED
+        quote.rejection_reason = f"Ask closed by admin: {reason.strip()[:900]}"
+    audit_admin_action(s, admin_id, "ask_closed", "ask", ask.id, reason)
+
+
+def admin_reject_quote(s, quote_id, admin_id, reason: str):
+    _admin(s, admin_id)
+    quote_ref = s.get(SellerQuote, quote_id)
+    _require(quote_ref is not None, "Quote not found")
+    ask = _lock(s, BuyerAsk, quote_ref.ask_id)
+    quote = _lock(s, SellerQuote, quote_id)
+    _require(ask.status is AskStatus.OPEN, "Quote is not on an open ask")
+    _require(quote.status is QuoteStatus.PENDING, "Only pending quotes can be rejected")
+    quote.status = QuoteStatus.REJECTED
+    quote.rejection_reason = reason.strip()[:1000]
+    audit_admin_action(s, admin_id, "quote_rejected", "quote", quote.id, reason)
 
 
 def refund_overdue_transfers(s) -> int:

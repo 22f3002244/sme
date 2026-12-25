@@ -6,6 +6,7 @@ from background_jobs import (
     purge_expired_recordings,
     utcnow,
 )
+from models import services
 from models.database import SessionLocal
 from storage import _s3_client, S3_BUCKET
 
@@ -28,8 +29,21 @@ def handler(event, context):
         }
 
     if task == "proof_purge":
+        try:
+            with SessionLocal.begin() as db:
+                deleted = purge_expired_recordings(db, utcnow())
+        except Exception:
+            with SessionLocal.begin() as db:
+                services.record_operational_event(
+                    db, "proof_purge", "failed",
+                    "Proof purge failed; see Lambda logs.",
+                )
+            raise
         with SessionLocal.begin() as db:
-            deleted = purge_expired_recordings(db, utcnow())
+            services.record_operational_event(
+                db, "proof_purge", "success",
+                f"Proof purge completed; {deleted} recordings removed.",
+            )
 
         return {"deleted_recordings": deleted}
 

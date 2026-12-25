@@ -9,8 +9,12 @@
 
 {% if not current_user.is_verified_seller %}
   <section class="card stack">
-    <p class="note warn">You must complete seller verification (mobile number, UPI ID, and Cashfree payout setup) before submitting a quote.</p>
-    <div class="row"><a class="btn" href="/account.html">Update mobile &amp; UPI</a><a class="btn ghost" href="/sell.html#payout-setup">Complete Cashfree verification</a></div>
+    {% if current_user.is_seller_ready %}
+      <p class="note warn">Your seller setup is complete; wait for admin approval before submitting quotes.</p>
+    {% else %}
+      <p class="note warn">Complete mobile, UPI, and Cashfree payout setup before requesting admin approval.</p>
+      <div class="row"><a class="btn" href="/account.html">Update mobile &amp; UPI</a><a class="btn ghost" href="/sell.html#payout-setup">Complete Cashfree verification</a></div>
+    {% endif %}
   </section>
 {% endif %}
 
@@ -19,6 +23,7 @@
   <section class="card"><h2>1. Your ticket quote</h2><div class="fields">
     <label>Ticket type / section<input name="ticket_type" maxlength="120" value="{{ ask.ticket_category }}" required></label>
     <label>Quantity<input name="quantity" type="number" min="1" max="{{ ask.qty }}" value="{{ ask.qty }}" required></label>
+    <label>Event time<input name="event_time" type="time" required><small>Enter the time shown on your ticket; the buyer provided the event date.</small></label>
     <label>Booked on<input name="booking_platform" maxlength="60" required placeholder="BookMyShow, District, etc."></label>
     <label>Booking ID (kept private, must be masked in video)<input name="booking_ref" maxlength="100" required></label>
     <label>Delivery method<select name="delivery_format" required>{% for fmt, label in delivery_formats %}<option value="{{ fmt.value }}">{{ label }}</option>{% endfor %}</select>
@@ -31,7 +36,7 @@
     <div class="code">{{ verification_code }}</div><input type="hidden" name="verification_code" value="{{ verification_code }}">
     <ul>
       <li><strong>Mask all sensitive details:</strong> QR codes, barcodes, booking IDs, your name, phone number, and email MUST be masked or hidden before/during recording.</li>
-      <li>Show the event name, date, ticket category/seat, quantity, and price paid.</li>
+      <li>Show the event name, date and time, ticket category/seat, quantity, and price paid.</li>
     </ul>
     <div class="row">
       <button type="button" id="start-recording">Record screen</button>

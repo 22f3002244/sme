@@ -22,15 +22,16 @@ from authlib.integrations.flask_client import OAuth
 from flask import (Flask, abort, flash, g, jsonify, redirect, render_template, request,
                    session, url_for)
 import httpx
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from werkzeug.utils import secure_filename
 
 from cities import INDIAN_CITIES
-from models import (AskStatus, BuyerAsk, Category, DeliveryFormat, Dispute, DisputeStatus,
+from models import (AdminAuditLog, AskStatus, BuyerAsk, Category, DeliveryFormat, Dispute,
+                    DisputeStatus,
                     MAX_MARKUP_PERCENT, Order, OrderStatus, Payment, PaymentStatus,
-                    ProofKind, ProofRecording, ProofUploader, QuoteStatus, Role,
-                    SellerQuote, TransferProof, User, utcnow)
+                    OperationalEvent, ProofKind, ProofRecording, ProofUploader,
+                    QuoteStatus, Role, SellerQuote, TransferProof, User, utcnow)
 from models import services
 from models.database import SessionLocal, engine, init_db
 from notifications import send_order_update_emails
@@ -129,6 +130,7 @@ app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=(cookie_secure_setting or "true").lower() == "true",
+    TEMPLATES_AUTO_RELOAD=app_env == "development",
 )
 oauth = OAuth(app)
 GOOGLE_OAUTH_ENABLED = bool(os.getenv("GOOGLE_CLIENT_ID") and os.getenv("GOOGLE_CLIENT_SECRET"))
@@ -207,6 +209,10 @@ def load_user_and_check_csrf():
     user_id = session.get("user_id")
     with SessionLocal() as db:
         g.user = db.get(User, uuid.UUID(user_id)) if user_id else None
+    if g.user and g.user.is_suspended:
+        session.clear()
+        g.user = None
+        flash("This account is suspended. Contact support if you believe this is an error.", "bad")
     if request.method == "POST" and not request.path.startswith("/webhooks/"):
         sent = request.form.get("_csrf") or request.headers.get("X-CSRF-Token")
         if not sent or sent != session.get("_csrf"):
@@ -230,6 +236,17 @@ def admin_required(view):
             abort(403)
         return view(*args, **kwargs)
     return wrapped
+
+
+def require_admin_confirmation():
+    if request.form.get("confirm") != "on":
+        abort(400, "Confirm this administrative action.")
+    reason = request.form.get("reason", "").strip()
+    if not reason:
+        abort(400, "Provide a reason for this administrative action.")
+    if len(reason) > 1000:
+        abort(400, "The reason must be 1000 characters or fewer.")
+    return reason
 
 
 def parse_uuid(value):
@@ -323,11 +340,19 @@ def _ist_display(dt: datetime) -> tuple[str, str]:
         ist_dt = dt.replace(tzinfo=IST)
     else:
         ist_dt = dt.astimezone(IST)
-    return dt.isoformat(), ist_dt.strftime("%d %b %Y, %I:%M %p")
+    return ist_dt.isoformat(), ist_dt.strftime("%d %b %Y, %I:%M %p")
+
+
+def _ist_date_display(dt: datetime) -> tuple[str, str]:
+    if dt.tzinfo is None:
+        ist_dt = dt.replace(tzinfo=IST)
+    else:
+        ist_dt = dt.astimezone(IST)
+    return ist_dt.date().isoformat(), ist_dt.strftime("%d %b %Y")
 
 
 def public_ask(ask: BuyerAsk) -> dict:
-    iso_date, display_date = _ist_display(ask.event_at)
+    iso_date, display_date = _ist_date_display(ask.event_at)
     pending_quotes = [q for q in ask.quotes if q.status is QuoteStatus.PENDING]
     return {
         "id": str(ask.id),
@@ -354,7 +379,16 @@ def public_quote(quote: SellerQuote) -> dict:
                     if quote.delivery_format is DeliveryFormat.COURIER else 0)
     buyer_fee = services.percentage_fee(subtotal, services.BUYER_PLATFORM_FEE_PERCENT)
     seller_fee = services.percentage_fee(subtotal, services.SELLER_PLATFORM_FEE_PERCENT)
-    iso_date, display_date = _ist_display(quote.ask.event_at)
+    ask_event_date = (
+        quote.ask.event_at.replace(tzinfo=IST)
+        if quote.ask.event_at.tzinfo is None
+        else quote.ask.event_at.astimezone(IST)
+    ).date()
+    quote_event_at = (
+        datetime.combine(ask_event_date, quote.event_time, tzinfo=IST)
+        if quote.event_time is not None else quote.ask.event_at
+    )
+    iso_date, display_date = _ist_display(quote_event_at)
     proof_id = next((r.id for r in quote.recordings if not r.purged_at), None)
     return {
         "id": str(quote.id),
@@ -449,22 +483,25 @@ def submit_ask():
     try:
         category = Category(form.get("category", ""))
         quantity = int(form.get("quantity", ""))
-        event_time = form.get("event_time", "").strip().upper()
-        if not re.fullmatch(r"(0?[1-9]|1[0-2]):[0-5][0-9]\s?(AM|PM)", event_time):
-            raise ValueError
         event_at = datetime.strptime(
-            f"{form.get('event_date', '')} {event_time}", "%Y-%m-%d %I:%M %p"
+            form.get("event_date", ""), "%Y-%m-%d"
         ).replace(tzinfo=IST)
     except (ValueError, TypeError):
-        abort(400, "Check the category, quantity, and 12-hour event date and time.")
-    if not 1 <= quantity <= 6 or event_at <= utcnow():
-        abort(400, "Quantity must be 1–6 and the event date must be in the future.")
+        abort(400, "Check the category, quantity, and event date.")
+    if not 1 <= quantity <= 6 or event_at.date() < datetime.now(IST).date():
+        abort(400, "Quantity must be 1–6 and the event date must be today or later.")
     for field in ("event_name", "city", "ticket_category"):
         if not form.get(field, "").strip():
             abort(400, f"{field.replace('_', ' ').capitalize()} is required.")
+    if "," in form["ticket_category"]:
+        abort(400, "Enter one ticket category only; use a separate ask for each category.")
     city = form["city"].strip()
-    if city not in INDIAN_CITIES:
-        abort(400, "Select a city from the list.")
+    if city == "__other__":
+        city = form.get("other_city", "").strip()
+        if not city or len(city) > 80:
+            abort(400, "Enter a city name no longer than 80 characters.")
+    elif city not in INDIAN_CITIES:
+        abort(400, "Select a city from the list or choose Other.")
     budget_paise = parse_money(form.get("budget_unit_rupees", ""))
     if budget_paise * quantity > 2**63 - 1:
         abort(400, "Budget exceeds the supported range.")
@@ -547,8 +584,9 @@ def submit_quote(ask_id):
         delivery = DeliveryFormat(form.get("delivery_format", ""))
         quantity = int(form.get("quantity", ""))
         markup = int(form.get("markup_percent", ""))
+        event_time = datetime.strptime(form.get("event_time", ""), "%H:%M").time()
     except (ValueError, TypeError):
-        abort(400, "Check the delivery format, quantity, and markup percentage.")
+        abort(400, "Check the event time, delivery format, quantity, and markup percentage.")
     if delivery not in SELLER_DELIVERY_FORMATS:
         abort(400, "Choose Official organizer transfer or Physical ticket via Porter.")
     if not 0 <= markup <= MAX_MARKUP_PERCENT:
@@ -593,6 +631,7 @@ def submit_quote(ask_id):
                 markup_percent=markup,
                 verification_code=form["verification_code"],
                 masking_confirmed=masking_confirmed,
+                event_time=event_time,
                 quote_id=quote_id,
             )
             db.add(ProofRecording(
@@ -717,6 +756,8 @@ def google_callback():
                             full_name=(info.get("name") or email.split("@")[0])[:120],
                             role=Role.ADMIN if email in admins else Role.USER)
                 db.add(user)
+        if user.is_suspended:
+            abort(403, "This account is suspended. Contact support.")
         user.role = Role.ADMIN if email in admins else Role.USER
         db.flush()
         user_id = str(user.id)
@@ -796,7 +837,12 @@ def update_account():
     city = request.form.get("city", "").strip()
     with SessionLocal.begin() as db:
         user = db.get(User, g.user.id)
-        if city and city not in INDIAN_CITIES and city != user.city:
+        city_is_custom = city == "__other__"
+        if city_is_custom:
+            city = request.form.get("other_city", "").strip()
+            if not city or len(city) > 80:
+                abort(400, "Enter a city name no longer than 80 characters.")
+        if city and not city_is_custom and city not in INDIAN_CITIES and city != user.city:
             abort(400, "Select a city from the list.")
         next_upi = request.form.get("upi_id", "").strip()[:100] or None
         if user.cashfree_vendor_id and next_upi != user.upi_id:
@@ -1079,11 +1125,19 @@ def dispute(order_id):
 @app.get("/admin.html")
 @admin_required
 def admin():
+    active_statuses = (
+        OrderStatus.AWAITING_AVAILABILITY,
+        OrderStatus.PENDING_PAYMENT,
+        OrderStatus.AWAITING_TRANSFER,
+        OrderStatus.AWAITING_CONFIRMATION,
+        OrderStatus.DISPUTED,
+        OrderStatus.PAYOUT_PENDING,
+    )
     with SessionLocal() as db:
         payouts = db.scalars(select(Order).where(Order.status == OrderStatus.PAYOUT_PENDING)
-                             .order_by(Order.created_at)).all()
+                             .order_by(Order.created_at).limit(100)).all()
         disputes = db.scalars(select(Dispute).where(Dispute.status == DisputeStatus.OPEN)
-                              .order_by(Dispute.created_at)).all()
+                              .order_by(Dispute.created_at).limit(100)).all()
         payout_items = [{"id": o.id, "quote": public_quote(o.quote),
                          "seller": o.quote.seller.full_name,
                          "upi": o.payout.upi_id if o.payout else "",
@@ -1111,7 +1165,140 @@ def admin():
                                   TransferProof.uploaded_by == ProofUploader.BUYER,
                               )).all()
                           ]} for d in disputes]
-    return render_template("admin.html", payouts=payout_items, disputes=dispute_items)
+        orders = db.scalars(
+            select(Order).order_by(Order.created_at.desc()).limit(100)
+        ).all()
+        order_items = [{
+            "id": order.id,
+            "event": public_quote(order.quote),
+            "buyer": order.buyer.full_name,
+            "buyer_email": order.buyer.email,
+            "seller": order.quote.seller.full_name,
+            "status": order.status.value,
+            "total": order.total_paise,
+            "payment_status": order.payment.status.value if order.payment else "not paid",
+            "payout_status": order.payout.status.value if order.payout else "not queued",
+            "created_at": order.created_at,
+            "can_cancel": order.status in (
+                OrderStatus.AWAITING_AVAILABILITY, OrderStatus.PENDING_PAYMENT
+            ),
+            "can_refund": order.status in (
+                OrderStatus.AWAITING_TRANSFER, OrderStatus.AWAITING_CONFIRMATION
+            ) and order.payment is not None
+                and order.payment.status is PaymentStatus.HELD
+                and order.payout is None,
+        } for order in orders]
+
+        users = db.scalars(select(User).order_by(User.created_at.desc()).limit(100)).all()
+        active_user_ids = set()
+        active_order_rows = db.execute(
+            select(Order.buyer_id, SellerQuote.seller_id)
+            .join(SellerQuote, Order.quote_id == SellerQuote.id)
+            .where(Order.status.in_(active_statuses))
+        ).all()
+        for buyer_id, seller_id in active_order_rows:
+            active_user_ids.add(buyer_id)
+            active_user_ids.add(seller_id)
+        user_items = [{
+            "id": user.id,
+            "name": user.full_name,
+            "email": user.email,
+            "phone": user.phone,
+            "city": user.city,
+            "role": user.role.value,
+            "seller_ready": user.is_seller_ready,
+            "seller_approved": user.seller_approved,
+            "suspended": user.is_suspended,
+            "has_active_orders": user.id in active_user_ids,
+            "created_at": user.created_at,
+        } for user in users]
+
+        asks = db.scalars(
+            select(BuyerAsk).where(BuyerAsk.status == AskStatus.OPEN)
+            .order_by(BuyerAsk.created_at.desc()).limit(100)
+        ).all()
+        ask_items = [{
+            **public_ask(ask),
+            "buyer": ask.buyer.full_name,
+            "created_at": ask.created_at,
+        } for ask in asks]
+        pending_quotes = db.scalars(
+            select(SellerQuote).join(BuyerAsk, SellerQuote.ask_id == BuyerAsk.id)
+            .where(
+                SellerQuote.status == QuoteStatus.PENDING,
+                BuyerAsk.status == AskStatus.OPEN,
+            )
+            .order_by(SellerQuote.created_at.desc()).limit(100)
+        ).all()
+        quote_items = [{
+            **public_quote(quote),
+            "buyer": quote.ask.buyer.full_name,
+            "created_at": quote.created_at,
+        } for quote in pending_quotes]
+
+        payment_rows = db.scalars(
+            select(Payment).order_by(Payment.created_at.desc()).limit(100)
+        ).all()
+        payment_items = [{
+            "id": payment.id,
+            "order_id": payment.order_id,
+            "event": payment.order.quote.event_name,
+            "buyer": payment.order.buyer.full_name,
+            "provider_payment_id": payment.provider_payment_id,
+            "status": payment.status.value,
+            "amount": payment.amount_paise,
+            "method": payment.method,
+            "created_at": payment.created_at,
+        } for payment in payment_rows]
+
+        audit_logs = db.scalars(
+            select(AdminAuditLog).order_by(AdminAuditLog.created_at.desc()).limit(100)
+        ).all()
+        audit_items = [{
+            "admin": log.admin.full_name,
+            "action": log.action,
+            "target_type": log.target_type,
+            "target_id": log.target_id,
+            "reason": log.reason,
+            "created_at": log.created_at,
+        } for log in audit_logs]
+        operational_events = db.scalars(
+            select(OperationalEvent).order_by(OperationalEvent.created_at.desc()).limit(100)
+        ).all()
+        operational_items = [{
+            "source": event.source,
+            "status": event.status,
+            "summary": event.summary,
+            "reference": event.reference,
+            "created_at": event.created_at,
+        } for event in operational_events]
+        counts = {
+            "users": db.scalar(select(func.count()).select_from(User)) or 0,
+            "orders": db.scalar(select(func.count()).select_from(Order)) or 0,
+            "open_asks": db.scalar(select(func.count()).select_from(BuyerAsk).where(
+                BuyerAsk.status == AskStatus.OPEN)) or 0,
+            "pending_quotes": db.scalar(select(func.count()).select_from(SellerQuote).where(
+                SellerQuote.status == QuoteStatus.PENDING)) or 0,
+            "open_disputes": db.scalar(select(func.count()).select_from(Dispute).where(
+                Dispute.status == DisputeStatus.OPEN)) or 0,
+            "pending_refunds": db.scalar(select(func.count()).select_from(Payment).where(
+                Payment.status == PaymentStatus.REFUND_PENDING)) or 0,
+            "pending_payouts": db.scalar(select(func.count()).select_from(Order).where(
+                Order.status == OrderStatus.PAYOUT_PENDING)) or 0,
+        }
+    return render_template(
+        "admin.html",
+        payouts=payout_items,
+        disputes=dispute_items,
+        orders=order_items,
+        users=user_items,
+        asks=ask_items,
+        quotes=quote_items,
+        payments=payment_items,
+        audit_logs=audit_items,
+        operational_events=operational_items,
+        counts=counts,
+    )
 
 
 @app.get("/orders/<order_id>/proofs/<proof_id>")
@@ -1147,6 +1334,7 @@ def view_transfer_proof(order_id, proof_id):
 @app.post("/admin/orders/<order_id>/release")
 @admin_required
 def release_payout(order_id):
+    reason = require_admin_confirmation()
     gateway = payment_gateway()
     order_uuid = parse_uuid(order_id)
     with SessionLocal() as db:
@@ -1167,6 +1355,9 @@ def release_payout(order_id):
                 order.payout.cashfree_released_at = utcnow()
                 db.add(services.OrderEvent(order_id=order_uuid, actor_id=g.user.id,
                                            message="Cashfree seller settlement released for processing."))
+                services.audit_admin_action(
+                    db, g.user.id, "payout_release_requested", "order", order_uuid, reason
+                )
         send_order_update_emails(order_uuid, exclude_user_id=g.user.id)
     flash("Cashfree settlement released for processing. Confirm paid after checking the actual settlement in Cashfree.", "ok")
     return redirect(url_for("admin"))
@@ -1178,12 +1369,13 @@ def confirm_payout(order_id):
     utr = request.form.get("utr", "").strip()
     if len(utr) < 6 or len(utr) > 64:
         abort(400, "Enter the actual Cashfree settlement reference / UTR.")
+    reason = require_admin_confirmation()
     with SessionLocal.begin() as db:
         order = db.get(Order, parse_uuid(order_id))
         if not order or not order.payout or not order.payout.cashfree_released_at:
             raise services.FlowError("Release the Cashfree settlement before confirming payment")
         order_uuid = order.id
-        services.issue_payout(db, order_uuid, g.user.id, utr)
+        services.issue_payout(db, order_uuid, g.user.id, utr, reason)
     send_order_update_emails(order_uuid, exclude_user_id=g.user.id)
     flash("Payout marked paid.", "ok")
     return redirect(url_for("admin"))
@@ -1192,10 +1384,17 @@ def confirm_payout(order_id):
 @app.post("/admin/disputes/<dispute_id>/resolve")
 @admin_required
 def resolve_dispute(dispute_id):
-    refund_buyer = request.form.get("decision") == "refund"
+    decision = request.form.get("decision")
+    if decision not in {"refund", "seller"}:
+        abort(400, "Choose a valid dispute resolution.")
+    refund_buyer = decision == "refund"
     note = request.form.get("note", "").strip()
     if not note:
         abort(400, "Add a resolution note.")
+    if len(note) > 1000:
+        abort(400, "Resolution notes must be 1000 characters or fewer.")
+    if request.form.get("confirm") != "on":
+        abort(400, "Confirm this dispute resolution.")
     dispute_uuid = parse_uuid(dispute_id)
     with SessionLocal.begin() as db:
         dispute_record = db.get(Dispute, dispute_uuid)
@@ -1205,6 +1404,80 @@ def resolve_dispute(dispute_id):
         services.resolve_dispute(db, dispute_uuid, g.user.id, refund_buyer, note[:1000])
     send_order_update_emails(order_uuid)
     flash("Dispute resolved. Any refund will be processed by the scheduled jobs.", "ok")
+    return redirect(url_for("admin"))
+
+
+@app.post("/admin/orders/<order_id>/cancel")
+@admin_required
+def admin_cancel_order(order_id):
+    reason = require_admin_confirmation()
+    order_uuid = parse_uuid(order_id)
+    with SessionLocal.begin() as db:
+        services.admin_cancel_order(db, order_uuid, g.user.id, reason)
+    send_order_update_emails(order_uuid)
+    flash("Unpaid order cancelled and ask reopened.", "ok")
+    return redirect(url_for("admin"))
+
+
+@app.post("/admin/orders/<order_id>/refund")
+@admin_required
+def admin_refund_order(order_id):
+    reason = require_admin_confirmation()
+    order_uuid = parse_uuid(order_id)
+    with SessionLocal.begin() as db:
+        services.admin_refund_order(db, order_uuid, g.user.id, reason)
+    send_order_update_emails(order_uuid)
+    flash("Buyer refund queued for Cashfree processing.", "ok")
+    return redirect(url_for("admin"))
+
+
+@app.post("/admin/users/<user_id>/seller-access")
+@admin_required
+def admin_update_seller_access(user_id):
+    reason = require_admin_confirmation()
+    action = request.form.get("action")
+    if action not in {"approve", "revoke"}:
+        abort(400, "Choose approve or revoke.")
+    with SessionLocal.begin() as db:
+        services.admin_approve_seller(
+            db, parse_uuid(user_id), g.user.id, action == "approve", reason
+        )
+    flash("Seller access updated.", "ok")
+    return redirect(url_for("admin"))
+
+
+@app.post("/admin/users/<user_id>/suspension")
+@admin_required
+def admin_update_user_suspension(user_id):
+    reason = require_admin_confirmation()
+    action = request.form.get("action")
+    if action not in {"suspend", "restore"}:
+        abort(400, "Choose suspend or restore.")
+    with SessionLocal.begin() as db:
+        services.admin_set_user_suspension(
+            db, parse_uuid(user_id), g.user.id, action == "suspend", reason
+        )
+    flash("User account status updated.", "ok")
+    return redirect(url_for("admin"))
+
+
+@app.post("/admin/asks/<ask_id>/close")
+@admin_required
+def admin_close_ask(ask_id):
+    reason = require_admin_confirmation()
+    with SessionLocal.begin() as db:
+        services.admin_cancel_ask(db, parse_uuid(ask_id), g.user.id, reason)
+    flash("Ask closed; pending quotes were rejected.", "ok")
+    return redirect(url_for("admin"))
+
+
+@app.post("/admin/quotes/<quote_id>/reject")
+@admin_required
+def admin_reject_quote(quote_id):
+    reason = require_admin_confirmation()
+    with SessionLocal.begin() as db:
+        services.admin_reject_quote(db, parse_uuid(quote_id), g.user.id, reason)
+    flash("Quote rejected.", "ok")
     return redirect(url_for("admin"))
 
 
@@ -1240,14 +1513,25 @@ def cashfree_webhook():
             existing = db.scalar(select(Payment).where(
                 Payment.provider_payment_id == provider_payment_id))
             if existing:
+                services.record_operational_event(
+                    db, "cashfree_webhook", "duplicate",
+                    "Duplicate payment notification ignored.", provider_payment_id,
+                )
                 return jsonify(ok=True)
             order = db.get(Order, order_id, with_for_update=True)
             if order is None:
+                services.record_operational_event(
+                    db, "cashfree_webhook", "unknown_order",
+                    "Verified payment notification references an unknown order.",
+                    provider_payment_id,
+                )
                 return jsonify(error="Unknown order"), 404
             if order.status is OrderStatus.PENDING_PAYMENT and order.total_paise == amount_paise:
                 services.payment_succeeded(db, order_id, "cashfree", provider_payment_id,
                                            amount_paise, payment.get("payment_group") or "unknown")
                 notification_needed = True
+                webhook_status = "processed"
+                webhook_summary = "Payment received and held for order delivery."
             elif order.payment is None:
                 if order.status is OrderStatus.PENDING_PAYMENT:
                     services.release_deal(
@@ -1260,10 +1544,32 @@ def cashfree_webhook():
                 db.add(services.OrderEvent(order_id=order.id,
                                            message="Late or mismatched Cashfree payment. Refund queued."))
                 notification_needed = True
+                webhook_status = "refund_pending"
+                webhook_summary = "Late or mismatched payment queued for refund."
             else:
                 late_payment = True
+                webhook_status = "late_payment"
+                webhook_summary = "Additional payment requires a refund attempt."
+            services.record_operational_event(
+                db, "cashfree_webhook", webhook_status, webhook_summary,
+                provider_payment_id,
+            )
         if late_payment:
-            gateway.refund(order_id.hex, f"late_{provider_payment_id}", amount_paise)
+            try:
+                gateway.refund(order_id.hex, f"late_{provider_payment_id}", amount_paise)
+            except (CashfreeError, httpx.HTTPError, ValueError):
+                with SessionLocal.begin() as db:
+                    services.record_operational_event(
+                        db, "cashfree_webhook", "refund_failed",
+                        "Late payment refund attempt failed; see application logs.",
+                        provider_payment_id,
+                    )
+                raise
+            with SessionLocal.begin() as db:
+                services.record_operational_event(
+                    db, "cashfree_webhook", "refund_submitted",
+                    "Late payment refund submitted to Cashfree.", provider_payment_id,
+                )
         if notification_needed:
             send_order_update_emails(order_id)
     elif kind == "REFUND_STATUS_WEBHOOK":
@@ -1280,8 +1586,31 @@ def cashfree_webhook():
                     notification_order_id = payment.order_id
                     db.add(services.OrderEvent(order_id=payment.order_id,
                                                message="Cashfree refund completed."))
+                    services.record_operational_event(
+                        db, "cashfree_webhook", "refund_completed",
+                        "Cashfree confirmed the refund.", payment.provider_payment_id,
+                    )
+                else:
+                    services.record_operational_event(
+                        db, "cashfree_webhook", "refund_unmatched",
+                        "Refund notification did not match a pending payment.",
+                        str(refund.get("cf_payment_id") or ""),
+                    )
             if notification_order_id:
                 send_order_update_emails(notification_order_id)
+        else:
+            with SessionLocal.begin() as db:
+                services.record_operational_event(
+                    db, "cashfree_webhook", "refund_pending",
+                    "Cashfree reported a non-success refund status.",
+                    str(refund.get("cf_payment_id") or ""),
+                )
+    else:
+        with SessionLocal.begin() as db:
+            services.record_operational_event(
+                db, "cashfree_webhook", "ignored",
+                f"Unsupported Cashfree webhook event: {str(kind or 'unknown')[:400]}",
+            )
     return jsonify(ok=True)
 
 

@@ -1,38 +1,221 @@
 {% extends "base.html" %}
 {% block title %}Admin console · SortMyEntries{% endblock %}
 {% block content %}
-<div><h1>Admin console</h1><p class="sub">Release seller payouts and resolve disputes.</p></div>
-<div class="row chips" id="tabs" hidden>
-  <button type="button" class="chip" data-tab="payouts">Payouts ({{ payouts|length }})</button>
-  <button type="button" class="chip" data-tab="disputes">Disputes ({{ disputes|length }})</button>
+<div>
+  <h1>Admin console</h1>
+  <p class="sub">Manage marketplace access, orders, payments, disputes, and system activity. Consequential actions require confirmation and a reason.</p>
 </div>
-<section class="stack" data-panel="payouts">
+
+<section class="fields" aria-label="Marketplace overview">
+  <div class="card"><span>Users</span><strong class="big">{{ counts.users }}</strong></div>
+  <div class="card"><span>Orders</span><strong class="big">{{ counts.orders }}</strong></div>
+  <div class="card"><span>Open asks</span><strong class="big">{{ counts.open_asks }}</strong></div>
+  <div class="card"><span>Pending quotes</span><strong class="big">{{ counts.pending_quotes }}</strong></div>
+  <div class="card"><span>Open disputes</span><strong class="big">{{ counts.open_disputes }}</strong></div>
+  <div class="card"><span>Refund queue</span><strong class="big">{{ counts.pending_refunds }}</strong></div>
+  <div class="card"><span>Payout queue</span><strong class="big">{{ counts.pending_payouts }}</strong></div>
+</section>
+
+<nav class="row chips" id="tabs" role="tablist" aria-label="Admin console sections" hidden>
+  <button type="button" class="chip" role="tab" id="tab-orders" aria-controls="panel-orders" aria-selected="true">Orders</button>
+  <button type="button" class="chip" role="tab" id="tab-users" aria-controls="panel-users" aria-selected="false">Users &amp; sellers ({{ users|length }})</button>
+  <button type="button" class="chip" role="tab" id="tab-marketplace" aria-controls="panel-marketplace" aria-selected="false">Asks &amp; quotes</button>
+  <button type="button" class="chip" role="tab" id="tab-money" aria-controls="panel-money" aria-selected="false">Payments &amp; disputes</button>
+  <button type="button" class="chip" role="tab" id="tab-operations" aria-controls="panel-operations" aria-selected="false">Operations &amp; audit</button>
+</nav>
+
+<section id="panel-orders" class="stack" data-panel="orders" role="tabpanel" aria-labelledby="tab-orders" tabindex="0">
+  <h2>Recent orders</h2>
+  {% for item in orders %}
+    <article class="card stack">
+      <div class="row between"><h3>{{ item.event.event }}</h3><span class="tag">{{ item.status|replace("_", " ")|title }}</span></div>
+      <dl>
+        <dt>Order</dt><dd class="mono">{{ item.id }}</dd>
+        <dt>Buyer</dt><dd>{{ item.buyer }} · {{ item.buyer_email }}</dd>
+        <dt>Seller</dt><dd>{{ item.seller }}</dd>
+        <dt>Event</dt><dd>{{ item.event.date_display }}</dd>
+        <dt>Order total</dt><dd>{{ item.total|inr }}</dd>
+        <dt>Payment</dt><dd>{{ item.payment_status|replace("_", " ")|title }}</dd>
+        <dt>Payout</dt><dd>{{ item.payout_status|replace("_", " ")|title }}</dd>
+        <dt>Created</dt><dd>{{ item.created_at }}</dd>
+      </dl>
+      {% if item.can_cancel or item.can_refund %}
+        <details>
+          <summary>Administrative actions</summary>
+          {% if item.can_cancel %}
+            <form method="post" action="/admin/orders/{{ item.id }}/cancel" class="stack">
+              <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+              <label>Reason<textarea name="reason" maxlength="1000" required></textarea></label>
+              <label class="check"><input type="checkbox" name="confirm" required><span>Cancel this unpaid order and reopen its ask.</span></label>
+              <button class="danger">Cancel unpaid order</button>
+            </form>
+          {% endif %}
+          {% if item.can_refund %}
+            <form method="post" action="/admin/orders/{{ item.id }}/refund" class="stack">
+              <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+              <label>Reason<textarea name="reason" maxlength="1000" required></textarea></label>
+              <label class="check"><input type="checkbox" name="confirm" required><span>Queue a refund for this held payment.</span></label>
+              <button class="danger">Queue buyer refund</button>
+            </form>
+          {% endif %}
+        </details>
+      {% else %}
+        <p class="hint">No manual order action is available in this state. Use the dispute or payout workflow where applicable.</p>
+      {% endif %}
+    </article>
+  {% else %}<p class="note">No orders recorded.</p>{% endfor %}
+  {% if orders|length == 100 %}<p class="hint">Showing the latest 100 orders.</p>{% endif %}
+</section>
+
+<section id="panel-users" class="stack" data-panel="users" role="tabpanel" aria-labelledby="tab-users" tabindex="0">
+  <h2>Users and seller access</h2>
+  {% for item in users %}
+    <article class="card stack">
+      <div class="row between">
+        <h3>{{ item.name }}</h3>
+        <span class="tag {% if item.suspended %}bad{% elif item.role == 'admin' %}warn{% else %}ok{% endif %}">
+          {% if item.suspended %}Suspended{% else %}{{ item.role|title }}{% endif %}
+        </span>
+      </div>
+      <dl>
+        <dt>User</dt><dd class="mono">{{ item.id }}</dd>
+        <dt>Email</dt><dd>{{ item.email }}</dd>
+        <dt>Phone</dt><dd>{{ item.phone or "Not provided" }}</dd>
+        <dt>City</dt><dd>{{ item.city or "Not provided" }}</dd>
+        <dt>Seller setup</dt><dd>
+          {% if not item.seller_ready %}Incomplete
+          {% elif item.seller_approved %}Approved
+          {% else %}Awaiting approval{% endif %}
+        </dd>
+        <dt>Joined</dt><dd>{{ item.created_at }}</dd>
+      </dl>
+      {% if item.role != "admin" %}
+        {% if item.seller_ready %}
+          <form method="post" action="/admin/users/{{ item.id }}/seller-access" class="stack">
+            <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+            <input type="hidden" name="action" value="{{ 'revoke' if item.seller_approved else 'approve' }}">
+            <label>Reason<textarea name="reason" maxlength="1000" required></textarea></label>
+            <label class="check"><input type="checkbox" name="confirm" required><span>
+              {% if item.seller_approved %}Revoke seller approval and reject pending quotes.{% else %}Approve this seller to submit quotes.{% endif %}
+            </span></label>
+            <button class="ghost">{{ "Revoke seller approval" if item.seller_approved else "Approve seller" }}</button>
+          </form>
+        {% endif %}
+        {% if item.suspended %}
+          <form method="post" action="/admin/users/{{ item.id }}/suspension" class="stack">
+            <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+            <input type="hidden" name="action" value="restore">
+            <label>Reason<textarea name="reason" maxlength="1000" required></textarea></label>
+            <label class="check"><input type="checkbox" name="confirm" required><span>Restore this account. Seller approval must be granted separately.</span></label>
+            <button>Restore account</button>
+          </form>
+        {% elif item.has_active_orders %}
+          <p class="hint">Account suspension is blocked until the user's active orders, disputes, and payouts are resolved.</p>
+        {% else %}
+          <form method="post" action="/admin/users/{{ item.id }}/suspension" class="stack">
+            <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+            <input type="hidden" name="action" value="suspend">
+            <label>Reason<textarea name="reason" maxlength="1000" required></textarea></label>
+            <label class="check"><input type="checkbox" name="confirm" required><span>Suspend login, revoke seller approval, and close open asks.</span></label>
+            <button class="danger">Suspend account</button>
+          </form>
+        {% endif %}
+      {% else %}
+        <p class="hint">Administrator accounts are protected from this console.</p>
+      {% endif %}
+    </article>
+  {% else %}<p class="note">No users recorded.</p>{% endfor %}
+  {% if users|length == 100 %}<p class="hint">Showing the latest 100 users.</p>{% endif %}
+</section>
+
+<section id="panel-marketplace" class="stack" data-panel="marketplace" role="tabpanel" aria-labelledby="tab-marketplace" tabindex="0">
+  <h2>Open asks</h2>
+  {% for item in asks %}
+    <article class="card stack">
+      <div class="row between"><h3>{{ item.event }}</h3><span class="tag">{{ item.status|title }}</span></div>
+      <p class="hint">{{ item.buyer }} · {{ item.date_display }} · {{ item.city }} · {{ item.qty }} × {{ item.ticket_category }} · Budget {{ item.budget_paise|inr }} each</p>
+      <form method="post" action="/admin/asks/{{ item.id }}/close" class="stack">
+        <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+        <label>Reason<textarea name="reason" maxlength="1000" required></textarea></label>
+        <label class="check"><input type="checkbox" name="confirm" required><span>Close this ask and reject its pending quotes.</span></label>
+        <button class="danger">Close ask</button>
+      </form>
+    </article>
+  {% else %}<p class="note">No open asks.</p>{% endfor %}
+
+  <h2>Pending quotes</h2>
+  {% for item in quotes %}
+    <article class="card stack">
+      <div class="row between"><h3>{{ item.event }}</h3><span class="tag">{{ item.status|title }}</span></div>
+      <p class="hint">{{ item.seller }} · Buyer: {{ item.buyer }} · {{ item.date_display }} · {{ item.qty }} × {{ item.ticket_type }} · {{ item.price_paise|inr }} each</p>
+      {% if item.proof_id %}<a href="/quotes/{{ item.id }}/proof">Review masked booking proof</a>{% endif %}
+      <form method="post" action="/admin/quotes/{{ item.id }}/reject" class="stack">
+        <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+        <label>Reason<textarea name="reason" maxlength="1000" required></textarea></label>
+        <label class="check"><input type="checkbox" name="confirm" required><span>Reject this pending quote.</span></label>
+        <button class="danger">Reject quote</button>
+      </form>
+    </article>
+  {% else %}<p class="note">No pending quotes on open asks.</p>{% endfor %}
+  {% if asks|length == 100 or quotes|length == 100 %}<p class="hint">Lists are limited to the latest 100 records.</p>{% endif %}
+</section>
+
+<section id="panel-money" class="stack" data-panel="money" role="tabpanel" aria-labelledby="tab-money" tabindex="0">
   <h2>Seller payouts</h2>
   {% for item in payouts %}
-    <div class="card"><h3>{{ item.quote.event }}</h3><dl>
-      <dt>Seller</dt><dd>{{ item.seller }}</dd><dt>UPI</dt><dd>{{ item.upi }}</dd>
-      <dt>Ticket subtotal</dt><dd>{{ item.subtotal|inr }}</dd>
-      {% if item.delivery_fee > 0 %}<dt>Porter delivery fee</dt><dd>{{ item.delivery_fee|inr }}</dd>{% endif %}
-      <dt>Buyer platform fee ({{ item.buyer_fee_percent }}%)</dt><dd>{{ item.buyer_fee|inr }}</dd>
-      <dt>Seller commission ({{ item.seller_fee_percent }}%)</dt><dd>-{{ item.seller_fee|inr }}</dd>
-      <dt>Buyer paid</dt><dd>{{ item.buyer_total|inr }}</dd>
-      <dt>Seller net payout</dt><dd class="big">{{ item.amount|inr }}</dd>
-    </dl>
+    <article class="card stack">
+      <h3>{{ item.quote.event }}</h3>
+      <dl>
+        <dt>Order</dt><dd class="mono">{{ item.id }}</dd>
+        <dt>Seller</dt><dd>{{ item.seller }}</dd><dt>UPI</dt><dd>{{ item.upi }}</dd>
+        <dt>Ticket subtotal</dt><dd>{{ item.subtotal|inr }}</dd>
+        {% if item.delivery_fee > 0 %}<dt>Porter delivery fee</dt><dd>{{ item.delivery_fee|inr }}</dd>{% endif %}
+        <dt>Buyer platform fee ({{ item.buyer_fee_percent }}%)</dt><dd>{{ item.buyer_fee|inr }}</dd>
+        <dt>Seller commission ({{ item.seller_fee_percent }}%)</dt><dd>-{{ item.seller_fee|inr }}</dd>
+        <dt>Buyer paid</dt><dd>{{ item.buyer_total|inr }}</dd>
+        <dt>Seller net payout</dt><dd class="big">{{ item.amount|inr }}</dd>
+      </dl>
       {% if not item.released %}
-        <form method="post" action="/admin/orders/{{ item.id }}/release"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><button>Release settlement</button></form>
+        <form method="post" action="/admin/orders/{{ item.id }}/release" class="stack">
+          <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+          <label>Reason<textarea name="reason" maxlength="1000" required></textarea></label>
+          <label class="check"><input type="checkbox" name="confirm" required><span>Release this seller settlement in Cashfree.</span></label>
+          <button>Release settlement</button>
+        </form>
       {% else %}
-        <p class="note ok">Settlement released for processing. Confirm only after verifying it.</p>
-        <form method="post" action="/admin/orders/{{ item.id }}/paid" class="fields"><input type="hidden" name="_csrf" value="{{ csrf_token() }}">
-          <label>Actual settlement reference / UTR<input name="utr" minlength="6" maxlength="64" required></label><button>Confirm payout received</button>
+        <p class="note ok">Settlement released for processing. Confirm only after verifying it in Cashfree.</p>
+        <form method="post" action="/admin/orders/{{ item.id }}/paid" class="stack">
+          <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+          <label>Actual settlement reference / UTR<input name="utr" minlength="6" maxlength="64" required></label>
+          <label>Reason<textarea name="reason" maxlength="1000" required></textarea></label>
+          <label class="check"><input type="checkbox" name="confirm" required><span>Confirm the payout was actually received by the seller.</span></label>
+          <button>Confirm payout received</button>
         </form>
       {% endif %}
-    </div>
+    </article>
   {% else %}<p class="note">No payouts waiting.</p>{% endfor %}
-</section>
-<section class="stack" data-panel="disputes">
+
+  <h2>Payment and refund status</h2>
+  {% for item in payments %}
+    <article class="card">
+      <h3>{{ item.event }}</h3>
+      <dl>
+        <dt>Order</dt><dd class="mono">{{ item.order_id }}</dd>
+        <dt>Buyer</dt><dd>{{ item.buyer }}</dd>
+        <dt>Provider payment ID</dt><dd class="mono">{{ item.provider_payment_id }}</dd>
+        <dt>Amount</dt><dd>{{ item.amount|inr }}</dd>
+        <dt>Method</dt><dd>{{ item.method|title }}</dd>
+        <dt>Status</dt><dd>{{ item.status|replace("_", " ")|title }}</dd>
+        <dt>Received</dt><dd>{{ item.created_at }}</dd>
+      </dl>
+    </article>
+  {% else %}<p class="note">No payments recorded.</p>{% endfor %}
+  {% if payments|length == 100 %}<p class="hint">Showing the latest 100 payments.</p>{% endif %}
+
   <h2>Open disputes</h2>
   {% for item in disputes %}
-    <div class="card"><h3>{{ item.quote.event }}</h3><p>{{ item.reason }}</p><p>Amount at issue: {{ item.amount|inr }}</p>
+    <article class="card stack">
+      <h3>{{ item.quote.event }}</h3><p>{{ item.reason }}</p><p>Amount at issue: {{ item.amount|inr }}</p>
       {% if item.proof_id %}<video controls playsinline src="/quotes/{{ item.quote.id }}/proof"></video>{% endif %}
       <h3>Seller transfer evidence</h3>
       {% for proof in item.proofs %}<a href="/orders/{{ proof.order_id }}/proofs/{{ proof.id }}">View seller evidence</a>{% else %}<p class="hint">None uploaded.</p>{% endfor %}
@@ -42,11 +225,38 @@
         {% if proof.kind == 'video' %}<video controls playsinline src="{{ url }}"></video>
         {% else %}<img class="evidence" src="{{ url }}" alt="Buyer's entry-denial photo">{% endif %}
       {% else %}<p class="hint">None uploaded.</p>{% endfor %}
-      <form method="post" action="/admin/disputes/{{ item.id }}/resolve" class="stack"><input type="hidden" name="_csrf" value="{{ csrf_token() }}">
-        <label>Resolution note<input name="note" required maxlength="1000"></label>
-        <div class="row"><button name="decision" value="refund">Refund buyer</button><button class="ghost" name="decision" value="seller">Approve seller payout</button></div>
+      <form method="post" action="/admin/disputes/{{ item.id }}/resolve" class="stack">
+        <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+        <label>Resolution note<textarea name="note" maxlength="1000" required></textarea></label>
+        <label class="check"><input type="checkbox" name="confirm" required><span>Confirm this dispute decision.</span></label>
+        <div class="row"><button name="decision" value="refund" class="danger">Refund buyer</button><button class="ghost" name="decision" value="seller">Approve seller payout</button></div>
       </form>
-    </div>
+    </article>
   {% else %}<p class="note">No open disputes.</p>{% endfor %}
+</section>
+
+<section id="panel-operations" class="stack" data-panel="operations" role="tabpanel" aria-labelledby="tab-operations" tabindex="0">
+  <h2>Operations and job health</h2>
+  <p class="hint">Database access is healthy while this console loads. Scheduled-task and verified webhook activity is recorded below without storing raw payloads or signatures.</p>
+  {% for item in operational_events %}
+    <article class="card">
+      <div class="row between"><h3>{{ item.source|replace("_", " ")|title }}</h3><span class="tag">{{ item.status|replace("_", " ")|title }}</span></div>
+      <p>{{ item.summary }}</p>
+      {% if item.reference %}<p class="hint">Reference: <span class="mono">{{ item.reference }}</span></p>{% endif %}
+      <p class="hint">{{ item.created_at }}</p>
+    </article>
+  {% else %}<p class="note">No job or webhook activity has been recorded yet.</p>{% endfor %}
+  {% if operational_events|length == 100 %}<p class="hint">Showing the latest 100 operations events.</p>{% endif %}
+
+  <h2>Administrative audit trail</h2>
+  {% for item in audit_logs %}
+    <article class="card">
+      <div class="row between"><h3>{{ item.action|replace("_", " ")|title }}</h3><span class="tag">{{ item.target_type|title }}</span></div>
+      <p>{{ item.admin }} · <span class="mono">{{ item.target_id }}</span></p>
+      <p>{{ item.reason }}</p>
+      <p class="hint">{{ item.created_at }}</p>
+    </article>
+  {% else %}<p class="note">No administrative actions recorded yet.</p>{% endfor %}
+  {% if audit_logs|length == 100 %}<p class="hint">Showing the latest 100 administrative actions.</p>{% endif %}
 </section>
 {% endblock %}

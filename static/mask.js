@@ -1,4 +1,17 @@
 (() => {
+  document.querySelectorAll('[data-city-select]').forEach(select => {
+    const otherField = select.form.querySelector('[data-city-other]');
+    const otherInput = otherField.querySelector('input');
+    const updateOtherCity = () => {
+      const isOther = select.value === '__other__';
+      otherField.hidden = !isOther;
+      otherInput.required = isOther;
+      if (!isOther) otherInput.value = '';
+    };
+    select.addEventListener('change', updateOtherCity);
+    updateOtherCity();
+  });
+
   document.querySelectorAll('input[type=file]').forEach(input => {
     input.addEventListener('change', async () => {
       input.setCustomValidity('');

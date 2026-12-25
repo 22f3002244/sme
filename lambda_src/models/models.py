@@ -4,11 +4,11 @@ from __future__ import annotations
 import enum
 import os
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 
 from cryptography.fernet import Fernet
 from sqlalchemy import (BigInteger, CheckConstraint, DateTime, Enum, ForeignKey, Index,
-                        MetaData, String, Text, TypeDecorator, func, text)
+                        MetaData, String, Text, Time, TypeDecorator, func, text)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 MAX_MARKUP_PERCENT = 10
@@ -76,7 +76,7 @@ class Role(enum.Enum):
 
 class Category(enum.Enum):
     CONCERTS = "concerts"
-    CRICKET = "cricket"
+    SPORT = "sport"
     COMEDY = "comedy"
     MOVIES = "movies"
     FESTIVALS = "festivals"
@@ -161,6 +161,8 @@ class User(Base):
     upi_id: Mapped[str | None] = mapped_column(EncryptedText())
     cashfree_vendor_id: Mapped[str | None] = mapped_column(String(80), unique=True)
     role: Mapped[Role] = enum_col(Role, default=Role.USER)
+    seller_approved: Mapped[bool] = mapped_column(default=False, server_default=text("false"))
+    is_suspended: Mapped[bool] = mapped_column(default=False, server_default=text("false"))
     phone_verified_at: Mapped[datetime | None]
     id_verified_at: Mapped[datetime | None]
     notify_email: Mapped[bool] = mapped_column(default=True)
@@ -175,6 +177,10 @@ class User(Base):
 
     @property
     def is_verified_seller(self) -> bool:
+        return bool(self.is_seller_ready and self.seller_approved and not self.is_suspended)
+
+    @property
+    def is_seller_ready(self) -> bool:
         return bool(self.phone and self.upi_id and self.cashfree_vendor_id)
 
 
@@ -221,6 +227,7 @@ class SellerQuote(Base):
     ask_id: Mapped[uuid.UUID] = fk("buyer_asks.id")
     seller_id: Mapped[uuid.UUID] = fk("users.id")
     event_name: Mapped[str] = mapped_column(String(200))
+    event_time: Mapped[time | None] = mapped_column(Time)
     ticket_type: Mapped[str] = mapped_column(String(120))
     quantity: Mapped[int] = mapped_column(default=1)
     booking_platform: Mapped[str] = mapped_column(String(60))
@@ -389,3 +396,32 @@ class OrderEvent(Base):
     message: Mapped[str] = mapped_column(String(500))
     created_at: Mapped[datetime] = created()
     order: Mapped[Order] = relationship(back_populates="events")
+
+
+class AdminAuditLog(Base):
+    __tablename__ = "admin_audit_logs"
+    __table_args__ = (
+        Index("ix_admin_audit_logs_created_at", "created_at"),
+        Index("ix_admin_audit_logs_admin_id_created_at", "admin_id", "created_at"),
+    )
+    id: Mapped[uuid.UUID] = pk()
+    admin_id: Mapped[uuid.UUID] = fk("users.id")
+    action: Mapped[str] = mapped_column(String(80))
+    target_type: Mapped[str] = mapped_column(String(40))
+    target_id: Mapped[str] = mapped_column(String(36))
+    reason: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = created()
+    admin: Mapped[User] = relationship()
+
+
+class OperationalEvent(Base):
+    __tablename__ = "operational_events"
+    __table_args__ = (
+        Index("ix_operational_events_source_created_at", "source", "created_at"),
+    )
+    id: Mapped[uuid.UUID] = pk()
+    source: Mapped[str] = mapped_column(String(40))
+    status: Mapped[str] = mapped_column(String(20))
+    summary: Mapped[str] = mapped_column(String(500))
+    reference: Mapped[str | None] = mapped_column(String(120))
+    created_at: Mapped[datetime] = created()

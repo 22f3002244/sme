@@ -3,29 +3,60 @@
 {% block content %}
 <h1>Account settings</h1>
 <div class="cols">
-  <form method="post" action="/account.html" class="stack">
-    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
-    <section class="card"><h2>Profile and payout details</h2><div class="fields">
-      <label>Full name<input name="full_name" value="{{ user.full_name }}" maxlength="120" required></label>
-      <label>Email<input value="{{ user.email }}" type="email" disabled></label>
-      <label>Mobile<input name="phone" type="tel" value="{{ user.phone or '' }}"></label>
-      <label>City<select name="city"><option value="">Select a city</option>
-        {% if user.city and user.city not in cities %}<option value="{{ user.city }}" selected>{{ user.city }} (current)</option>{% endif %}
-        {% for city in cities %}<option value="{{ city }}" {% if user.city == city %}selected{% endif %}>{{ city }}</option>{% endfor %}
-      </select></label>
-      <label>UPI ID<input name="upi_id" value="{{ user.upi_id or '' }}" maxlength="100"></label>
-    </div><p class="hint">A phone number and UPI ID are required for seller payouts.</p></section>
-    <section class="card"><h2>Notifications</h2><p class="hint">Email order updates are sent through SES when configured. WhatsApp delivery is not connected yet; this preference will be used once a WhatsApp provider is configured.</p>
-      <label class="check"><input type="checkbox" name="notify_email" {% if user.notify_email %}checked{% endif %}>Email order updates</label>
-      <label class="check"><input type="checkbox" name="notify_whatsapp" {% if user.notify_whatsapp %}checked{% endif %}>WhatsApp updates</label>
+  <div class="stack">
+    <form method="post" action="/account.html" class="stack">
+      <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+      <section class="card"><h2>Profile and payout details</h2><div class="fields">
+        <label>Full name<input name="full_name" value="{{ user.full_name }}" maxlength="120" required></label>
+        <label>Email<input value="{{ user.email }}" type="email" disabled></label>
+        <label>Mobile<input name="phone" type="tel" value="{{ user.phone or '' }}"></label>
+        <label>City<select name="city"><option value="">Select a city</option>
+          {% if user.city and user.city not in cities %}<option value="{{ user.city }}" selected>{{ user.city }} (current)</option>{% endif %}
+          {% for city in cities %}<option value="{{ city }}" {% if user.city == city %}selected{% endif %}>{{ city }}</option>{% endfor %}
+        </select></label>
+        <label>UPI ID<input name="upi_id" value="{{ user.upi_id or '' }}" maxlength="100"></label>
+      </div><p class="hint">A phone number, UPI ID, and PAN verification are required for verified sellers.</p></section>
+      <section class="card"><h2>Notifications</h2><p class="hint">Email order updates are sent through SES when configured.</p>
+        <label class="check"><input type="checkbox" name="notify_email" {% if user.notify_email %}checked{% endif %}>Email order updates</label>
+        <label class="check"><input type="checkbox" name="notify_whatsapp" {% if user.notify_whatsapp %}checked{% endif %}>WhatsApp updates</label>
+      </section>
+      <section class="card"><h2>Booking proof retention</h2>
+        <p class="hint">Masked booking proof recordings are kept in private storage and automatically deleted 15 days after the event unless an open dispute requires them.</p>
+      </section>
+      <div><button>Save changes</button></div>
+    </form>
+
+    <section class="card stack">
+      <h2>My asks ({{ asks|length }})</h2>
+      {% for ask in asks %}
+        <div class="row between">
+          <div><a href="/ask/{{ ask.id }}"><b>{{ ask.event }}</b></a><p class="hint">{{ ask.qty }} × {{ ask.ticket_category }} · Budget {{ ask.budget_paise|inr }} · {{ ask.quote_count }} pending quote(s)</p></div>
+          <span class="tag">{{ ask.status|title }}</span>
+        </div>
+      {% else %}
+        <p class="hint">You have not posted any asks yet.</p>
+      {% endfor %}
     </section>
-    <section class="card"><h2>Booking proof retention</h2>
-      <p class="hint">Booking proof recordings and their database records are automatically deleted 15 days after the event. If there is an open dispute, they are retained until it is resolved.</p>
+
+    <section class="card stack">
+      <h2>My quotes ({{ quotes|length }})</h2>
+      {% for q in quotes %}
+        <div class="row between">
+          <div><a href="/ask/{{ q.ask_id }}"><b>{{ q.event }} ({{ q.ticket_type }} × {{ q.qty }})</b></a><p class="hint">Quoted {{ q.price_paise|inr }} each (+{{ q.markup }}%)</p></div>
+          <span class="tag">{{ q.status|title }}</span>
+        </div>
+      {% else %}
+        <p class="hint">You have not submitted any quotes yet.</p>
+      {% endfor %}
     </section>
-    <div><button>Save changes</button></div>
-  </form>
+  </div>
   <aside class="stack">
-    <section class="card"><h2>Signed in</h2><p class="hint">{{ user.email }}</p><a class="btn ghost" href="/order.html">My orders</a><a class="btn ghost" href="/sell.html">Sell a ticket</a></section>
+    <section class="card"><h2>Signed in</h2><p class="hint">{{ user.email }}</p>
+      <p class="hint">{% if user.is_verified_seller %}<span class="tag ok">Verified seller</span>{% else %}<span class="tag warn">Seller verification pending</span>{% endif %}</p>
+      <a class="btn ghost" href="/ask.html">Post an ask</a>
+      <a class="btn ghost" href="/sell.html">Quote asks</a>
+      <a class="btn ghost" href="/order.html">My orders</a>
+    </section>
   </aside>
 </div>
 {% endblock %}

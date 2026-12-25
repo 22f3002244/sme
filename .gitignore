@@ -5,3 +5,6 @@ __pycache__/
 instance/
 .aws-sam/
 samconfig.toml
+*.bak
+packaged.yaml
+deployed-template.yaml

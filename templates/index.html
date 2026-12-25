@@ -1,50 +1,49 @@
 {% extends "base.html" %}
-{% block title %}SortMyEntries: Explore tickets{% endblock %}
+{% block title %}SortMyEntries: Buyer Asks{% endblock %}
 {% from "_art.html" import art %}
 {% block content %}
 <section class="hero">
-  <div><h1>Fair tickets.<br>Nothing extra.</h1>
-    <p class="sub">Listings are reviewed before they go live. Buyers pay a 5% platform fee on the ticket subtotal; sellers pay a 3% commission deducted from their payout.</p>
-    <div class="row" style="margin-top:28px"><a class="btn" href="#tickets">Browse tickets</a><a class="btn ghost" href="/sell.html">Sell yours</a></div>
+  <div><h1>Name your ask.<br>Verified sellers quote you.</h1>
+    <p class="sub">Post the event, category, quantity, and your budget. Verified sellers submit masked booking proof and quotes capped at 10% above face value so inflated resale stays out.</p>
+    <div class="row" style="margin-top:28px"><a class="btn" href="/ask.html">Post an ask</a><a class="btn ghost" href="#asks">Browse open asks</a></div>
   </div>
-  {% if listings %}{% set top = listings[0] %}
-    <a class="feature event" href="/ticket.html?id={{ top.id }}">{{ art(top.category) }}
-      <div class="foot"><b>{{ top.event }}</b><span class="mono">{{ top.price_paise|inr }}</span></div></a>
-  {% endif %}
 </section>
-<section id="tickets" class="stack">
-  <h2>Available tickets</h2>
-  {% if listings %}
+<section id="asks" class="stack">
+  <h2>Open buyer asks</h2>
+  {% if asks %}
     <div class="row chips" id="cats" hidden>
       <button type="button" class="chip" data-cat="" aria-pressed="true">All</button>
-      {% for c in listings|map(attribute="category")|unique %}<button type="button" class="chip" data-cat="{{ c }}" aria-pressed="false">{{ c|title }}</button>{% endfor %}
+      {% for c in asks|map(attribute="category")|unique %}<button type="button" class="chip" data-cat="{{ c }}" aria-pressed="false">{{ c|title }}</button>{% endfor %}
     </div>
     <div class="bar" id="controls" role="search" hidden>
       <label>Search<input id="q" type="search" placeholder="Event, venue or city"></label>
-      <label>City<select id="city"><option value="">All cities</option>{% for c in listings|map(attribute="city")|unique|sort %}<option value="{{ c }}">{{ c }}</option>{% endfor %}</select></label>
+      <label>City<select id="city"><option value="">All cities</option>{% for c in asks|map(attribute="city")|unique|sort %}<option value="{{ c }}">{{ c }}</option>{% endfor %}</select></label>
       <label>On or after<input id="from" type="date"></label>
-      <label>Sort by<select id="sort"><option value="date">Soonest first</option><option value="low">Price: low to high</option><option value="markup">Lowest markup</option></select></label>
+      <label>Sort by<select id="sort"><option value="date">Soonest first</option><option value="low">Budget: low to high</option></select></label>
     </div>
     <p class="hint" id="count" aria-live="polite"></p>
     <div class="grid" id="list">
-      {% for listing in listings %}
-        <a class="event" href="/ticket.html?id={{ listing.id }}" data-cat="{{ listing.category }}" data-city="{{ listing.city }}" data-date="{{ listing.date }}" data-price="{{ listing.price_paise }}" data-markup="{{ listing.markup }}" data-text="{{ listing.event }} {{ listing.venue }} {{ listing.city }}">
-          {{ art(listing.category) }}
-          <div><h3>{{ listing.event }}</h3><p>{{ listing.date_display }}</p><p>{{ listing.venue }}, {{ listing.city }}</p></div>
-          <div class="row"><span class="tag">{{ listing.category|title }}</span><span class="tag">{{ listing.seat }}</span><span class="tag">{{ listing.qty }} ticket{{ "s" if listing.qty != 1 else "" }}</span></div>
-          <div class="foot"><span><span class="big">{{ listing.price_paise|inr }}</span> ticket price each</span><span class="capline">+{{ listing.markup }}% markup</span></div>
+      {% for ask in asks %}
+        <a class="event" href="/ask/{{ ask.id }}" data-cat="{{ ask.category }}" data-city="{{ ask.city }}" data-date="{{ ask.date }}" data-price="{{ ask.budget_paise }}" data-markup="0" data-text="{{ ask.event }} {{ ask.venue }} {{ ask.city }} {{ ask.ticket_category }}">
+          {{ art(ask.category) }}
+          <div><h3>{{ ask.event }}</h3><p>{{ ask.date_display }}</p><p>{{ ask.venue ~ ', ' if ask.venue else '' }}{{ ask.city }}</p></div>
+          <div class="row"><span class="tag">{{ ask.category|title }}</span><span class="tag">{{ ask.ticket_category }}</span><span class="tag">{{ ask.qty }} ticket{{ "s" if ask.qty != 1 else "" }}</span><span class="tag">{{ ask.quote_count }} quote{{ "s" if ask.quote_count != 1 else "" }}</span></div>
+          <div class="foot"><span><span class="big">{{ ask.budget_paise|inr }}</span> budget each</span><span class="capline">Open for quotes</span></div>
         </a>
       {% endfor %}
     </div>
-    <p class="note" id="empty" hidden>No tickets match. Clear a filter or try another city.</p>
+    <p class="note" id="empty" hidden>No asks match. Clear a filter or try another city.</p>
   {% else %}
-    <p class="note">No tickets are currently listed. Check back soon or <a href="/sell.html">list yours</a>.</p>
+    <p class="note">No open asks yet. <a href="/ask.html">Post the first ask</a> to get quotes from verified sellers.</p>
   {% endif %}
 </section>
 <section class="how">
-  <div><span>1</span><b>Request</b><p>Pay securely through our checkout.</p></div>
-  <div><span>2</span><b>Transfer</b><p>The seller sends you the ticket.</p></div>
-  <div><span>3</span><b>Confirm</b><p>Check that it is in your booking app.</p></div>
-  <div><span>4</span><b>Settle</b><p>Seller payment is released after you confirm receipt.</p></div>
+  <div><span>1</span><b>Ask</b><p>Buyer posts event, date, quantity, category and budget per ticket.</p></div>
+  <div><span>2</span><b>Quote</b><p>Verified seller with spare tickets quotes price, quantity and type.</p></div>
+  <div><span>3</span><b>Proof</b><p>Seller records booking app with QR, booking ID, name, phone and email masked.</p></div>
+  <div><span>4</span><b>Accept</b><p>Buyer reviews quotes and proof, then accepts and locks one deal.</p></div>
+  <div><span>5</span><b>Pay</b><p>Buyer pays ticket price, delivery and platform fee; seller share is held.</p></div>
+  <div><span>6</span><b>Deliver</b><p>Physical tickets go via Porter; digital tickets use official transfer.</p></div>
+  <div><span>7</span><b>Confirm</b><p>Buyer confirms entry at the venue. Seller is then paid.</p></div>
 </section>
 {% endblock %}

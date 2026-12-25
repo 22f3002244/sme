@@ -1,5 +1,6 @@
 (() => {
-  const form = document.querySelector('form[action="/sell.html"]');
+  const form = document.querySelector('form[data-recorder-form]') || document.querySelector('form[action="/sell.html"]');
+  if (!form) return;
   const startButton = document.getElementById("start-recording");
   const stopButton = document.getElementById("stop-recording");
   const removeButton = document.getElementById("remove-proof");
@@ -82,7 +83,7 @@
       transfer.items.add(file);
       proofInput.files = transfer.files;
       showFile(file);
-      setStatus("Recording attached to your listing. It will upload when you submit the listing; remove it to record again.", "ok");
+      setStatus("Recording attached to your quote. It will upload when you submit; remove it to record again.", "ok");
     } catch (error) {
       setStatus("This browser could not attach the recording automatically. Please upload a video file instead.", "bad");
     }
@@ -192,14 +193,13 @@
   form.addEventListener("submit", event => {
     if (recorder && recorder.state !== "inactive") {
       event.preventDefault();
-      setStatus("Stop screen sharing before submitting your listing.", "warn");
+      setStatus("Stop screen sharing before submitting your quote.", "warn");
     }
   });
   window.addEventListener("beforeunload", stopTracks);
 
-  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== "function" ||
-      typeof window.MediaRecorder !== "function") {
-    startButton.disabled = true;
-    setStatus("In-app screen recording needs a supported browser on HTTPS or localhost. You can upload a video instead.", "warn");
+  if (!navigator.mediaDevices?.getDisplayMedia || !window.MediaRecorder) {
+    startButton.hidden = true;
+    setStatus("Recording isn't available in this browser. Start your phone's screen recorder, show the code above, open your booking app, mask sensitive details, then upload the video below (max 50 MB).", "warn");
   }
 })();

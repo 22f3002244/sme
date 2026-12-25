@@ -1,45 +1,18 @@
 {% extends "base.html" %}
 {% block title %}Admin console · SortMyEntries{% endblock %}
 {% block content %}
-<div><h1>Admin console</h1><p class="sub">Review booking proof, resolve disputes, and release seller settlement.</p></div>
+<div><h1>Admin console</h1><p class="sub">Release seller payouts and resolve disputes.</p></div>
 <div class="row chips" id="tabs" hidden>
-  <button type="button" class="chip" data-tab="reviews">Verification ({{ reviews|length }})</button>
   <button type="button" class="chip" data-tab="payouts">Payouts ({{ payouts|length }})</button>
   <button type="button" class="chip" data-tab="disputes">Disputes ({{ disputes|length }})</button>
 </div>
-<section class="stack" data-panel="reviews">
-  <h2>Listings for review</h2>
-  {% for item in reviews %}
-    <form class="card" method="post" action="/admin/listings/{{ item.id }}/review">
-      <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
-      <div class="row between"><h3>{{ item.listing.event }}</h3><span class="tag warn">In review</span></div>
-      <div class="cols"><div class="stack">
-        {% if item.proof %}<video controls playsinline src="/admin/proofs/{{ item.proof }}"></video>{% else %}<p class="note bad">No recording found.</p>{% endif %}
-        <dl><dt>Seller</dt><dd>{{ item.seller }}</dd><dt>Event date</dt><dd>{{ item.listing.date_display }}</dd>
-          <dt>Venue</dt><dd>{{ item.listing.venue }}, {{ item.listing.city }}</dd><dt>Seat</dt><dd>{{ item.listing.seat }} × {{ item.listing.qty }}</dd>
-          <dt>Booking ID</dt><dd>{{ item.booking_ref }}</dd><dt>Paid per ticket</dt><dd>{{ item.listing.paid_paise|inr }}</dd>
-          <dt>Listing price</dt><dd>{{ item.listing.price_paise|inr }} (+{{ item.listing.markup }}%)</dd></dl>
-      </div><div class="stack">
-        {% for key, label in [
-          ('name_matches', 'Account name or phone matches seller'),
-          ('event_matches', 'Event, date, and seat match'),
-          ('booking_ref_matches', 'Booking reference matches'),
-          ('price_matches', 'Price paid matches recording'),
-          ('code_visible', 'One-time code is visible'),
-          ('no_editing_signs', 'No signs of editing'),
-        ] %}<label class="check"><input type="checkbox" name="{{ key }}"><span>{{ label }}</span></label>{% endfor %}
-        <label>Rejection reason<textarea name="reason" maxlength="1000"></textarea></label>
-        <div class="row"><button name="decision" value="approve">Approve and publish</button><button class="danger" name="decision" value="reject">Reject</button></div>
-      </div></div>
-    </form>
-  {% else %}<p class="note">No listings waiting for review.</p>{% endfor %}
-</section>
 <section class="stack" data-panel="payouts">
   <h2>Seller payouts</h2>
   {% for item in payouts %}
-    <div class="card"><h3>{{ item.listing.event }}</h3><dl>
+    <div class="card"><h3>{{ item.quote.event }}</h3><dl>
       <dt>Seller</dt><dd>{{ item.seller }}</dd><dt>UPI</dt><dd>{{ item.upi }}</dd>
       <dt>Ticket subtotal</dt><dd>{{ item.subtotal|inr }}</dd>
+      {% if item.delivery_fee > 0 %}<dt>Porter delivery fee</dt><dd>{{ item.delivery_fee|inr }}</dd>{% endif %}
       <dt>Buyer platform fee ({{ item.buyer_fee_percent }}%)</dt><dd>{{ item.buyer_fee|inr }}</dd>
       <dt>Seller commission ({{ item.seller_fee_percent }}%)</dt><dd>-{{ item.seller_fee|inr }}</dd>
       <dt>Buyer paid</dt><dd>{{ item.buyer_total|inr }}</dd>
@@ -59,8 +32,16 @@
 <section class="stack" data-panel="disputes">
   <h2>Open disputes</h2>
   {% for item in disputes %}
-    <div class="card"><h3>{{ item.listing.event }}</h3><p>{{ item.reason }}</p><p>Amount at issue: {{ item.amount|inr }}</p>
-      {% for proof in item.proofs %}<a href="/orders/{{ proof.order_id }}/proofs/{{ proof.id }}">View transfer evidence</a>{% endfor %}
+    <div class="card"><h3>{{ item.quote.event }}</h3><p>{{ item.reason }}</p><p>Amount at issue: {{ item.amount|inr }}</p>
+      {% if item.proof_id %}<video controls playsinline src="/quotes/{{ item.quote.id }}/proof"></video>{% endif %}
+      <h3>Seller transfer evidence</h3>
+      {% for proof in item.proofs %}<a href="/orders/{{ proof.order_id }}/proofs/{{ proof.id }}">View seller evidence</a>{% else %}<p class="hint">None uploaded.</p>{% endfor %}
+      <h3>Buyer entry-denial evidence</h3>
+      {% for proof in item.buyer_proofs %}
+        {% set url = '/orders/' ~ proof.order_id ~ '/proofs/' ~ proof.id %}
+        {% if proof.kind == 'video' %}<video controls playsinline src="{{ url }}"></video>
+        {% else %}<img class="evidence" src="{{ url }}" alt="Buyer's entry-denial photo">{% endif %}
+      {% else %}<p class="hint">None uploaded.</p>{% endfor %}
       <form method="post" action="/admin/disputes/{{ item.id }}/resolve" class="stack"><input type="hidden" name="_csrf" value="{{ csrf_token() }}">
         <label>Resolution note<input name="note" required maxlength="1000"></label>
         <div class="row"><button name="decision" value="refund">Refund buyer</button><button class="ghost" name="decision" value="seller">Approve seller payout</button></div>

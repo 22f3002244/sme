@@ -9,9 +9,8 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from functools import wraps
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
-
 
 from cryptography.fernet import Fernet
 from dotenv import load_dotenv
@@ -20,7 +19,6 @@ ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
 
 from authlib.integrations.flask_client import OAuth
-from botocore.exceptions import BotoCoreError
 from flask import (Flask, abort, flash, g, jsonify, redirect, render_template, request,
                    session, url_for)
 import httpx
@@ -29,18 +27,19 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from werkzeug.utils import secure_filename
 
 from cities import INDIAN_CITIES
-from models import (Category, DeliveryFormat, Dispute, DisputeStatus, Listing, ListingStatus,
-                    MAX_MARKUP_PERCENT, Order, OrderStatus, Payment, PaymentStatus, ProofRecording,
-                    Role, TransferProof, User, utcnow)
+from models import (AskStatus, BuyerAsk, Category, DeliveryFormat, Dispute, DisputeStatus,
+                    MAX_MARKUP_PERCENT, Order, OrderStatus, Payment, PaymentStatus,
+                    ProofKind, ProofRecording, ProofUploader, QuoteStatus, Role,
+                    SellerQuote, TransferProof, User, utcnow)
 from models import services
 from models.database import SessionLocal, engine, init_db
 from notifications import send_order_update_emails
 from payment.client import Cashfree, CashfreeError
+from payment.porter import PorterClient, PorterError
 from storage import (S3_BUCKET, delete_private_object, get_private_object,
                      local_private_path, private_object_exists, put_private_object,
                      upload_existing_local_object)
-
-from background_jobs import process_payment_jobs, purge_expired_recordings
+from background_jobs import process_payment_jobs
 
 INSTANCE = ROOT / "instance"
 VIDEO_MIMES = {
@@ -54,8 +53,8 @@ VIDEO_MIMES = {
 }
 IST = ZoneInfo("Asia/Kolkata")
 SELLER_DELIVERY_FORMATS = {
-    DeliveryFormat.APP_TRANSFER: "In App transfer",
-    DeliveryFormat.COURIER: "Delivery via courier",
+    DeliveryFormat.APP_TRANSFER: "Digital (Official organizer transfer)",
+    DeliveryFormat.COURIER: "Physical (Porter delivery)",
 }
 DELIVERY_FORMAT_LABELS = {
     **SELLER_DELIVERY_FORMATS,
@@ -126,7 +125,7 @@ app.config.update(
     SITE_URL=site_url,
     CLOUDFRONT_URL=cloudfront_url,
     STATIC_ASSET_VERSION=os.getenv("STATIC_ASSET_VERSION", ""),
-    MAX_CONTENT_LENGTH=50 * 1024 * 1024,
+    MAX_CONTENT_LENGTH=65 * 1024 * 1024,
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=(cookie_secure_setting or "true").lower() == "true",
@@ -158,74 +157,67 @@ def set_security_headers(response):
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     if app.config["APP_ENV"] == "production":
-        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
 
 
 @app.context_processor
 def inject_globals():
     def asset_url(filename):
-        path = url_for("static", filename=filename)
-        if not cloudfront_url:
-            return path
-        version = app.config["STATIC_ASSET_VERSION"]
-        return f"{cloudfront_url}{path}" + (f"?v={quote(version, safe='')}" if version else "")
+        cf = app.config["CLOUDFRONT_URL"]
+        base = f"{cf}/static/{filename}" if cf else url_for("static", filename=filename)
+        ver = app.config["STATIC_ASSET_VERSION"]
+        return f"{base}?v={ver}" if ver else base
 
     return {
-        "current_user": getattr(g, "user", None),
+        "current_user": g.get("user"),
         "csrf_token": csrf_token,
+        "google_oauth_enabled": GOOGLE_OAUTH_ENABLED,
         "asset_url": asset_url,
     }
 
 
 @app.get("/healthz")
 def health_check():
-    from sqlalchemy import text
-    from sqlalchemy.exc import SQLAlchemyError
-
     try:
-        with engine.connect() as connection:
-            connection.execute(text("SELECT 1"))
+        with engine.connect() as conn:
+            conn.exec_driver_sql("SELECT 1")
     except SQLAlchemyError:
-        log.exception("Application database health check failed.")
+        log.exception("Database health check failed")
         return jsonify(status="unhealthy"), 503
     return jsonify(status="ok")
 
 
 @app.template_filter("inr")
 def inr(amount_paise):
-    amount = Decimal(amount_paise) / 100
-    if amount == amount.to_integral_value():
-        return "₹{:,.0f}".format(amount)
-    return "₹{:,.2f}".format(amount)
+    rupees, paise = divmod(int(amount_paise), 100)
+    return f"₹{rupees:,}.{paise:02d}" if paise else f"₹{rupees:,}"
 
 
 def csrf_token():
-    token = session.get("_csrf_token")
-    if token is None:
-        token = session["_csrf_token"] = uuid.uuid4().hex
+    token = session.get("_csrf")
+    if not token:
+        token = os.urandom(16).hex()
+        session["_csrf"] = token
     return token
 
 
 @app.before_request
 def load_user_and_check_csrf():
-    g.user = None
     user_id = session.get("user_id")
-    if user_id:
-        with SessionLocal() as db:
-            g.user = db.get(User, uuid.UUID(user_id))
-    if request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.endpoint != "cashfree_webhook":
-        supplied = request.headers.get("X-CSRF-Token") or request.form.get("_csrf")
-        if not supplied or not csrf_token() or supplied != session.get("_csrf_token"):
-            abort(400, "Invalid CSRF token")
+    with SessionLocal() as db:
+        g.user = db.get(User, uuid.UUID(user_id)) if user_id else None
+    if request.method == "POST" and not request.path.startswith("/webhooks/"):
+        sent = request.form.get("_csrf") or request.headers.get("X-CSRF-Token")
+        if not sent or sent != session.get("_csrf"):
+            abort(403, "Security token expired. Reload the page and try again.")
 
 
 def login_required(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
-        if g.user is None:
-            flash("Sign in with Google to continue.", "warn")
-            return redirect(url_for("login", next=request.full_path))
+        if not g.user:
+            return redirect(url_for("login", next=request.full_path if request.query_string else request.path))
         return view(*args, **kwargs)
     return wrapped
 
@@ -242,21 +234,76 @@ def admin_required(view):
 
 def parse_uuid(value):
     try:
-        return uuid.UUID(str(value))
-    except (ValueError, TypeError, AttributeError):
+        return uuid.UUID(value)
+    except ValueError:
         abort(404)
+
+
+def locked_order(db, order_id):
+    order = db.scalar(select(Order).where(Order.id == order_id).with_for_update()
+                      .execution_options(populate_existing=True))
+    if order is None:
+        abort(404)
+    return order
 
 
 def cleanup_uncommitted_upload(storage_key):
     try:
         delete_private_object(storage_key)
-    except (BotoCoreError, OSError, ValueError):
-        log.exception("Could not clean up uncommitted private upload %s.", storage_key)
+    except Exception:
+        log.exception("Failed to remove uncommitted upload %s", storage_key)
+
+
+def detect_proof_type(content):
+    if content.startswith(b"%PDF-"):
+        return ProofKind.PDF, "application/pdf", ".pdf"
+    if (content.startswith(b"\x89PNG\r\n\x1a\n") or content.startswith(b"\xff\xd8\xff")
+            or content.startswith((b"GIF87a", b"GIF89a"))):
+        mime = "image/png" if content.startswith(b"\x89PNG") else (
+            "image/jpeg" if content.startswith(b"\xff\xd8\xff") else "image/gif"
+        )
+        return ProofKind.IMAGE, mime, mimetypes.guess_extension(mime)
+    if len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        return ProofKind.IMAGE, "image/webp", ".webp"
+    if content.startswith(b"BM"):
+        return ProofKind.IMAGE, "image/bmp", ".bmp"
+    if content.startswith((b"II*\x00", b"MM\x00*")):
+        return ProofKind.IMAGE, "image/tiff", ".tiff"
+    if content.startswith(b"\x00\x00\x01\x00"):
+        return ProofKind.IMAGE, "image/x-icon", ".ico"
+    if len(content) >= 12 and content[4:8] == b"ftyp":
+        brand = content[8:12]
+        if brand in {b"avif", b"avis"}:
+            return ProofKind.IMAGE, "image/avif", ".avif"
+        if brand in {b"heic", b"heix", b"mif1", b"msf1"}:
+            return ProofKind.IMAGE, "image/heic", ".heic"
+        if brand == b"qt  ":
+            return ProofKind.VIDEO, "video/quicktime", ".mov"
+        return ProofKind.VIDEO, "video/mp4", ".mp4"
+    if content.startswith(b"\x1aE\xdf\xa3"):
+        return ProofKind.VIDEO, "video/webm", ".webm"
+    if len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"AVI ":
+        return ProofKind.VIDEO, "video/x-msvideo", ".avi"
+    if content.startswith(b"OggS"):
+        return ProofKind.VIDEO, "video/ogg", ".ogv"
+    abort(400, "File contents must be a valid video, image, or PDF.")
+
+
+def read_proof_upload(upload, max_bytes, required_kind=None):
+    content = upload.stream.read(max_bytes + 1)
+    if not content:
+        abort(400, "The uploaded proof is empty.")
+    if len(content) > max_bytes:
+        abort(400, f"The uploaded proof exceeds {max_bytes // (1024 * 1024)} MB.")
+    kind, content_type, suffix = detect_proof_type(content)
+    if required_kind and kind is not required_kind:
+        abort(400, f"Upload a valid {required_kind.value} file.")
+    return content, kind, content_type, suffix
 
 
 def payment_gateway():
     try:
-        return Cashfree()
+        return Cashfree(production=app.config["CASHFREE_ENV"] == "production")
     except KeyError:
         abort(503, "Cashfree credentials are not configured")
 
@@ -271,38 +318,76 @@ def parse_money(value: str) -> int:
         abort(400, "Enter a valid positive price with at most two decimals.")
 
 
-def public_listing(listing: Listing) -> dict:
-    subtotal = listing.unit_price_paise * listing.quantity
+def _ist_display(dt: datetime) -> tuple[str, str]:
+    if dt.tzinfo is None:
+        ist_dt = dt.replace(tzinfo=IST)
+    else:
+        ist_dt = dt.astimezone(IST)
+    return dt.isoformat(), ist_dt.strftime("%d %b %Y, %I:%M %p")
+
+
+def public_ask(ask: BuyerAsk) -> dict:
+    iso_date, display_date = _ist_display(ask.event_at)
+    pending_quotes = [q for q in ask.quotes if q.status is QuoteStatus.PENDING]
+    return {
+        "id": str(ask.id),
+        "buyer_id": str(ask.buyer_id),
+        "buyer_name": ask.buyer.full_name,
+        "event": ask.event_name,
+        "category": ask.category.value,
+        "city": ask.city,
+        "venue": ask.venue,
+        "date": iso_date,
+        "date_display": display_date,
+        "ticket_category": ask.ticket_category,
+        "qty": ask.quantity,
+        "budget_paise": ask.budget_unit_paise,
+        "budget_total_paise": ask.budget_unit_paise * ask.quantity,
+        "status": ask.status.value,
+        "quote_count": len(pending_quotes),
+    }
+
+
+def public_quote(quote: SellerQuote) -> dict:
+    subtotal = quote.unit_price_paise * quote.quantity
+    delivery_fee = (services.porter_delivery_fee_paise()
+                    if quote.delivery_format is DeliveryFormat.COURIER else 0)
     buyer_fee = services.percentage_fee(subtotal, services.BUYER_PLATFORM_FEE_PERCENT)
     seller_fee = services.percentage_fee(subtotal, services.SELLER_PLATFORM_FEE_PERCENT)
-    event_at = listing.event_at
-    if event_at.tzinfo is None:
-        event_at = event_at.replace(tzinfo=IST)
-    else:
-        event_at = event_at.astimezone(IST)
+    iso_date, display_date = _ist_display(quote.ask.event_at)
+    proof_id = next((r.id for r in quote.recordings if not r.purged_at), None)
     return {
-        "id": str(listing.id),
-        "event": listing.event_name,
-        "category": listing.category.value,
-        "city": listing.city,
-        "venue": listing.venue,
-        "date": listing.event_at.isoformat(),
-        "date_display": event_at.strftime("%d %b %Y, %I:%M %p"),
-        "seat": listing.seat,
-        "qty": listing.quantity,
-        "paid_paise": listing.paid_unit_paise,
-        "markup": listing.markup_percent,
-        "price_paise": listing.unit_price_paise,
+        "id": str(quote.id),
+        "ask_id": str(quote.ask_id),
+        "seller_id": str(quote.seller_id),
+        "seller": quote.seller.full_name,
+        "seller_verified": quote.seller.is_verified_seller,
+        "event": quote.event_name,
+        "category": quote.ask.category.value,
+        "city": quote.ask.city,
+        "venue": quote.ask.venue,
+        "date": iso_date,
+        "date_display": display_date,
+        "ticket_type": quote.ticket_type,
+        "qty": quote.quantity,
+        "paid_paise": quote.paid_unit_paise,
+        "markup": quote.markup_percent,
+        "price_paise": quote.unit_price_paise,
+        "within_budget": quote.unit_price_paise <= quote.ask.budget_unit_paise,
         "subtotal_paise": subtotal,
+        "delivery_fee_paise": delivery_fee,
         "buyer_fee_paise": buyer_fee,
-        "buyer_total_paise": subtotal + buyer_fee,
+        "buyer_total_paise": subtotal + delivery_fee + buyer_fee,
         "seller_fee_paise": seller_fee,
         "seller_payout_paise": subtotal - seller_fee,
         "buyer_fee_percent": services.BUYER_PLATFORM_FEE_PERCENT,
         "seller_fee_percent": services.SELLER_PLATFORM_FEE_PERCENT,
-        "format": DELIVERY_FORMAT_LABELS[listing.delivery_format],
-        "seller": listing.seller.full_name,
-        "status": listing.status.value,
+        "delivery_format": quote.delivery_format.value,
+        "format": DELIVERY_FORMAT_LABELS[quote.delivery_format],
+        "masking_confirmed": quote.masking_confirmed,
+        "proof_id": str(proof_id) if proof_id else None,
+        "status": quote.status.value,
+        "rejection_reason": quote.rejection_reason,
     }
 
 
@@ -326,10 +411,17 @@ def handle_cashfree_error(exc):
     return redirect(request.referrer or url_for("index"))
 
 
+@app.errorhandler(PorterError)
+def handle_porter_error(exc):
+    log.error("Porter request failed: %s", exc)
+    flash("Porter could not complete the pickup booking. Please retry.", "bad")
+    return redirect(request.referrer or url_for("orders"))
+
+
 @app.errorhandler(httpx.HTTPError)
 def handle_http_error(exc):
     log.warning("External HTTP request failed: %s", exc)
-    flash("Could not reach Cashfree. Please retry in a moment.", "bad")
+    flash("Could not reach external service. Please retry in a moment.", "bad")
     return redirect(request.referrer or url_for("index"))
 
 
@@ -337,24 +429,251 @@ def handle_http_error(exc):
 @app.get("/index.html")
 def index():
     with SessionLocal() as db:
-        listings = db.scalars(
-            select(Listing).where(Listing.status == ListingStatus.LIVE).order_by(Listing.event_at)
+        asks = db.scalars(
+            select(BuyerAsk).where(BuyerAsk.status == AskStatus.OPEN).order_by(BuyerAsk.event_at)
         ).all()
-        items = [public_listing(row) for row in listings]
-    return render_template("index.html", listings=items)
+        items = [public_ask(row) for row in asks]
+    return render_template("index.html", asks=items)
 
 
-@app.get("/ticket.html")
-def ticket():
-    listing_id = request.args.get("id")
-    if not listing_id:
-        return redirect(url_for("index"))
+@app.get("/ask.html")
+@login_required
+def new_ask():
+    return render_template("ask.html", categories=list(Category), cities=INDIAN_CITIES)
+
+
+@app.post("/ask.html")
+@login_required
+def submit_ask():
+    form = request.form
+    try:
+        category = Category(form.get("category", ""))
+        quantity = int(form.get("quantity", ""))
+        event_time = form.get("event_time", "").strip().upper()
+        if not re.fullmatch(r"(0?[1-9]|1[0-2]):[0-5][0-9]\s?(AM|PM)", event_time):
+            raise ValueError
+        event_at = datetime.strptime(
+            f"{form.get('event_date', '')} {event_time}", "%Y-%m-%d %I:%M %p"
+        ).replace(tzinfo=IST)
+    except (ValueError, TypeError):
+        abort(400, "Check the category, quantity, and 12-hour event date and time.")
+    if not 1 <= quantity <= 6 or event_at <= utcnow():
+        abort(400, "Quantity must be 1–6 and the event date must be in the future.")
+    for field in ("event_name", "city", "ticket_category"):
+        if not form.get(field, "").strip():
+            abort(400, f"{field.replace('_', ' ').capitalize()} is required.")
+    city = form["city"].strip()
+    if city not in INDIAN_CITIES:
+        abort(400, "Select a city from the list.")
+    budget_paise = parse_money(form.get("budget_unit_rupees", ""))
+    if budget_paise * quantity > 2**63 - 1:
+        abort(400, "Budget exceeds the supported range.")
+
+    with SessionLocal.begin() as db:
+        ask = services.create_ask(
+            db,
+            buyer_id=g.user.id,
+            event_name=form["event_name"],
+            category=category,
+            city=city,
+            venue=form.get("venue", ""),
+            event_at=event_at,
+            ticket_category=form["ticket_category"],
+            quantity=quantity,
+            budget_unit_paise=budget_paise,
+        )
+        ask_id = ask.id
+    flash("Your ask is live! Verified sellers can now submit quotes with masked proof.", "ok")
+    return redirect(url_for("view_ask", ask_id=ask_id))
+
+
+@app.get("/ask/<ask_id>")
+def view_ask(ask_id):
+    ask_uuid = parse_uuid(ask_id)
     with SessionLocal() as db:
-        listing = db.get(Listing, parse_uuid(listing_id))
-        if listing is None or listing.status is not ListingStatus.LIVE:
+        ask = db.get(BuyerAsk, ask_uuid)
+        if ask is None:
             abort(404)
-        item = public_listing(listing)
-    return render_template("ticket.html", listing=item)
+        ask_data = public_ask(ask)
+        is_buyer = bool(g.user and ask.buyer_id == g.user.id)
+        if is_buyer:
+            visible_quotes = [public_quote(q) for q in ask.quotes]
+        elif g.user:
+            visible_quotes = [public_quote(q) for q in ask.quotes if q.seller_id == g.user.id]
+        else:
+            visible_quotes = []
+    return render_template("ask_detail.html", ask=ask_data, quotes=visible_quotes, is_buyer=is_buyer)
+
+
+@app.post("/asks/<ask_id>/cancel")
+@login_required
+def cancel_ask(ask_id):
+    ask_uuid = parse_uuid(ask_id)
+    with SessionLocal.begin() as db:
+        services.cancel_ask(db, ask_uuid, g.user.id)
+    flash("Ask cancelled.", "ok")
+    return redirect(url_for("account"))
+
+
+@app.get("/ask/<ask_id>/quote")
+@login_required
+def new_quote(ask_id):
+    ask_uuid = parse_uuid(ask_id)
+    with SessionLocal() as db:
+        ask = db.get(BuyerAsk, ask_uuid)
+        if ask is None or ask.status is not AskStatus.OPEN:
+            abort(404)
+        if ask.buyer_id == g.user.id:
+            flash("You cannot submit a quote on your own ask.", "bad")
+            return redirect(url_for("view_ask", ask_id=ask_id))
+        ask_data = public_ask(ask)
+    code = "SM-" + str(uuid.uuid4().int % 9000 + 1000)
+    return render_template(
+        "quote.html",
+        ask=ask_data,
+        verification_code=code,
+        delivery_formats=SELLER_DELIVERY_FORMATS.items(),
+        max_markup=MAX_MARKUP_PERCENT,
+        porter_fee_paise=services.porter_delivery_fee_paise(),
+    )
+
+
+@app.post("/ask/<ask_id>/quote")
+@login_required
+def submit_quote(ask_id):
+    ask_uuid = parse_uuid(ask_id)
+    form = request.form
+    try:
+        delivery = DeliveryFormat(form.get("delivery_format", ""))
+        quantity = int(form.get("quantity", ""))
+        markup = int(form.get("markup_percent", ""))
+    except (ValueError, TypeError):
+        abort(400, "Check the delivery format, quantity, and markup percentage.")
+    if delivery not in SELLER_DELIVERY_FORMATS:
+        abort(400, "Choose Official organizer transfer or Physical ticket via Porter.")
+    if not 0 <= markup <= MAX_MARKUP_PERCENT:
+        abort(400, f"Markup must be 0–{MAX_MARKUP_PERCENT}% to prevent inflated resale.")
+    for field in ("ticket_type", "booking_platform", "booking_ref", "verification_code"):
+        if not form.get(field, "").strip():
+            abort(400, f"{field.replace('_', ' ').capitalize()} is required.")
+    masking_confirmed = form.get("masking_confirmed") == "on"
+    if not masking_confirmed:
+        abort(400, "Confirm that QR codes, barcodes, booking IDs, name, phone, and email are masked.")
+
+    proof = request.files.get("proof")
+    if not proof or not proof.filename or not proof.mimetype.startswith("video/"):
+        abort(400, "Record or upload a video screen recording of the ticket proof.")
+    content = proof.read()
+    if not content or len(content) > 50 * 1024 * 1024:
+        abort(400, "The proof recording is empty or larger than 50 MB.")
+    digest = hashlib.sha256(content).hexdigest()
+    paid = parse_money(form.get("paid_unit_rupees", ""))
+    unit_price = services.price_for(paid, markup)
+    if unit_price <= 0 or paid > 2**63 - 1 or unit_price * quantity > 2**63 - 1:
+        abort(400, "The ticket price exceeds the supported range.")
+
+    ext = Path(secure_filename(proof.filename)).suffix.lower()
+    if ext not in VIDEO_MIMES:
+        abort(400, "Use an MP4, WebM, MOV, OGG, or AVI recording.")
+    storage_key = f"private/proofs/{uuid.uuid4().hex}{ext}"
+    put_private_object(storage_key, content, VIDEO_MIMES[ext])
+    quote_id = uuid.uuid4()
+    try:
+        with SessionLocal.begin() as db:
+            quote = services.submit_quote(
+                db,
+                ask_id=ask_uuid,
+                seller_id=g.user.id,
+                ticket_type=form["ticket_type"],
+                quantity=quantity,
+                booking_platform=form["booking_platform"],
+                booking_ref=form["booking_ref"],
+                delivery_format=delivery,
+                paid_unit_paise=paid,
+                markup_percent=markup,
+                verification_code=form["verification_code"],
+                masking_confirmed=masking_confirmed,
+                quote_id=quote_id,
+            )
+            db.add(ProofRecording(
+                quote_id=quote.id,
+                storage_key=storage_key,
+                sha256=digest,
+                size_bytes=len(content),
+                purge_after=quote.ask.event_at + timedelta(days=15),
+            ))
+    except IntegrityError:
+        cleanup_uncommitted_upload(storage_key)
+        flash("That booking reference is already quoted or this proof recording was already uploaded.", "bad")
+        return redirect(url_for("new_quote", ask_id=ask_id))
+    except Exception:
+        cleanup_uncommitted_upload(storage_key)
+        raise
+    flash("Quote and masked proof submitted to the buyer!", "ok")
+    return redirect(url_for("view_ask", ask_id=ask_id))
+
+
+@app.get("/quotes/<quote_id>/proof")
+@login_required
+def view_quote_proof(quote_id):
+    from flask import send_file
+    quote_uuid = parse_uuid(quote_id)
+    with SessionLocal() as db:
+        quote = db.get(SellerQuote, quote_uuid)
+        if not quote:
+            abort(404)
+        is_admin = g.user.role is Role.ADMIN
+        is_buyer = quote.ask.buyer_id == g.user.id
+        is_seller = quote.seller_id == g.user.id
+        if not (is_admin or is_buyer or is_seller):
+            abort(403)
+        recording = next((r for r in quote.recordings if not r.purged_at), None)
+        if not recording:
+            abort(404)
+        storage_key = recording.storage_key
+    suffix = Path(storage_key.replace("\\", "/")).suffix.lower()
+    if suffix not in VIDEO_MIMES:
+        abort(404)
+    try:
+        content = get_private_object(storage_key)
+    except FileNotFoundError:
+        abort(404)
+    normalized_key = storage_key.replace("\\", "/")
+    response = send_file(io.BytesIO(content), mimetype=VIDEO_MIMES[suffix],
+                         download_name=Path(normalized_key).name, as_attachment=False)
+    response.cache_control.private = True
+    response.cache_control.no_store = True
+    return response
+
+
+@app.post("/quotes/<quote_id>/reject")
+@login_required
+def reject_quote(quote_id):
+    quote_uuid = parse_uuid(quote_id)
+    reason = request.form.get("reason", "").strip() or None
+    with SessionLocal.begin() as db:
+        quote = db.get(SellerQuote, quote_uuid)
+        if not quote:
+            abort(404)
+        ask_id = quote.ask_id
+        services.reject_quote(db, quote_uuid, g.user.id, reason)
+    flash("Quote rejected.", "ok")
+    return redirect(url_for("view_ask", ask_id=ask_id))
+
+
+@app.post("/quotes/<quote_id>/accept")
+@login_required
+def accept_quote(quote_id):
+    quote_uuid = parse_uuid(quote_id)
+    transfer_to = request.form.get("transfer_to", "").strip()
+    delivery_address = request.form.get("delivery_address", "").strip() or None
+    if len(transfer_to) < 5 or len(transfer_to) > 320:
+        abort(400, "Enter your phone number or email address for ticket delivery/transfer.")
+    with SessionLocal.begin() as db:
+        buyer = db.get(User, g.user.id)
+        order = services.accept_quote(db, quote_uuid, buyer.id, transfer_to, delivery_address)
+    flash("Quote locked. The seller will confirm availability before you pay.", "ok")
+    return redirect(url_for("orders"))
 
 
 @app.get("/login.html")
@@ -362,12 +681,18 @@ def login():
     return render_template("login.html")
 
 
+def google_callback_uri():
+    callback_path = url_for("google_callback")
+    if app.config["APP_ENV"] == "production":
+        return f'{app.config["SITE_URL"]}{callback_path}'
+    return url_for("google_callback", _external=True)
+
+
 @app.get("/auth/google")
 def google_login():
     if not GOOGLE_OAUTH_ENABLED:
         abort(503, "Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to enable Google sign-in.")
-    callback = app.config["SITE_URL"] + url_for("google_callback")
-    return oauth.google.authorize_redirect(callback)
+    return oauth.google.authorize_redirect(google_callback_uri())
 
 
 @app.get("/auth/google/callback")
@@ -411,85 +736,18 @@ def logout():
     return redirect(url_for("index"))
 
 
-@app.post("/sell.html")
-@login_required
-def submit_listing():
-    form = request.form
-    try:
-        category = Category(form.get("category", ""))
-        delivery = DeliveryFormat(form.get("delivery_format", ""))
-        quantity = int(form.get("quantity", ""))
-        markup = int(form.get("markup_percent", ""))
-        event_time = form.get("event_time", "").strip().upper()
-        if not re.fullmatch(r"(0?[1-9]|1[0-2]):[0-5][0-9]\s?(AM|PM)", event_time):
-            raise ValueError
-        event_at = datetime.strptime(
-            f"{form.get('event_date', '')} {event_time}", "%Y-%m-%d %I:%M %p"
-        ).replace(tzinfo=IST)
-    except (ValueError, TypeError):
-        abort(400, "Check the category, delivery format, quantity, markup, and 12-hour event date and time.")
-    if delivery not in SELLER_DELIVERY_FORMATS:
-        abort(400, "Choose In App transfer or Delivery via courier.")
-    if not 1 <= quantity <= 6 or not 0 <= markup <= MAX_MARKUP_PERCENT or event_at <= utcnow():
-        abort(400, f"Quantity must be 1–6, markup 0–{MAX_MARKUP_PERCENT}%, and the event date must be in the future.")
-    for field in ("event_name", "city", "venue", "seat", "booking_platform", "booking_ref", "verification_code"):
-        if not form.get(field, "").strip():
-            abort(400, f"{field.replace('_', ' ').capitalize()} is required.")
-    city = form["city"].strip()
-    if city not in INDIAN_CITIES:
-        abort(400, "Select a city from the list.")
-    proof = request.files.get("proof")
-    if not proof or not proof.filename or not proof.mimetype.startswith("video/"):
-        abort(400, "Upload a video screen recording of the booking proof.")
-    content = proof.read()
-    if not content or len(content) > 50 * 1024 * 1024:
-        abort(400, "The proof recording is empty or larger than 50 MB.")
-    digest = hashlib.sha256(content).hexdigest()
-    paid = parse_money(form.get("paid_unit_rupees", ""))
-    unit_price = services.price_for(paid, markup)
-    if unit_price <= 0 or paid > 2**63 - 1 or unit_price * quantity > 2**63 - 1:
-        abort(400, "The ticket price exceeds the supported range.")
-    listing_id = uuid.uuid4()
-    ext = Path(secure_filename(proof.filename)).suffix.lower()
-    if ext not in VIDEO_MIMES:
-        abort(400, "Use an MP4, WebM, MOV, OGG, or AVI recording.")
-    storage_key = f"private/proofs/{uuid.uuid4().hex}{ext}"
-    put_private_object(storage_key, content, VIDEO_MIMES[ext])
-    try:
-        with SessionLocal.begin() as db:
-            listing = Listing(
-                id=listing_id, seller_id=g.user.id, event_name=form["event_name"].strip()[:200],
-                category=category, city=city, venue=form["venue"].strip()[:200],
-                event_at=event_at, seat=form["seat"].strip()[:120], quantity=quantity,
-                booking_platform=form["booking_platform"].strip()[:60],
-                booking_ref=form["booking_ref"].strip()[:100], delivery_format=delivery,
-                paid_unit_paise=paid, markup_percent=markup, unit_price_paise=unit_price,
-                verification_code=form["verification_code"].strip()[:16],
-                status=ListingStatus.IN_REVIEW,
-            )
-            db.add(listing)
-            db.add(ProofRecording(listing_id=listing_id, storage_key=storage_key,
-                                  sha256=digest, size_bytes=len(content),
-                                  purge_after=event_at + timedelta(days=15)))
-    except IntegrityError:
-        cleanup_uncommitted_upload(storage_key)
-        flash("That booking reference is already listed or this proof recording was already uploaded.", "bad")
-        return redirect(url_for("sell"))
-    except SQLAlchemyError:
-        cleanup_uncommitted_upload(storage_key)
-        raise
-    flash("Listing submitted for review.", "ok")
-    return redirect(url_for("account"))
-
-
 @app.get("/sell.html")
 @login_required
 def sell():
-    code = "SM-" + str(uuid.uuid4().int % 9000 + 1000)
-    return render_template("sell.html", verification_code=code,
-                           categories=list(Category),
-                           delivery_formats=SELLER_DELIVERY_FORMATS.items(),
-                           cities=INDIAN_CITIES)
+    with SessionLocal() as db:
+        asks = db.scalars(
+            select(BuyerAsk).where(
+                BuyerAsk.status == AskStatus.OPEN,
+                BuyerAsk.buyer_id != g.user.id,
+            ).order_by(BuyerAsk.event_at)
+        ).all()
+        items = [public_ask(row) for row in asks]
+    return render_template("sell.html", asks=items)
 
 
 @app.post("/seller/payout-setup")
@@ -511,8 +769,8 @@ def payout_setup():
                               user.email, cashfree_phone(user.phone), user.upi_id, pan, business_type)
     with SessionLocal.begin() as db:
         db.get(User, g.user.id).cashfree_vendor_id = vendor_id
-    flash("Seller payout details submitted to Cashfree.", "ok")
-    return redirect(url_for("sell"))
+    flash("Seller verification and Cashfree payout details saved.", "ok")
+    return redirect(request.referrer or url_for("sell"))
 
 
 @app.get("/account.html")
@@ -520,9 +778,13 @@ def payout_setup():
 def account():
     with SessionLocal() as db:
         user = db.get(User, g.user.id)
-        listings = db.scalars(select(Listing).where(Listing.seller_id == user.id)
-                              .order_by(Listing.created_at.desc())).all()
-    return render_template("account.html", user=user, listings=listings, cities=INDIAN_CITIES)
+        asks = db.scalars(select(BuyerAsk).where(BuyerAsk.buyer_id == user.id)
+                          .order_by(BuyerAsk.created_at.desc())).all()
+        quotes = db.scalars(select(SellerQuote).where(SellerQuote.seller_id == user.id)
+                            .order_by(SellerQuote.created_at.desc())).all()
+        ask_items = [public_ask(a) for a in asks]
+        quote_items = [public_quote(q) for q in quotes]
+    return render_template("account.html", user=user, asks=ask_items, quotes=quote_items, cities=INDIAN_CITIES)
 
 
 @app.post("/account.html")
@@ -556,7 +818,7 @@ def orders():
         user = db.get(User, g.user.id)
         bought = db.scalars(select(Order).where(Order.buyer_id == user.id)
                             .order_by(Order.created_at.desc())).all()
-        selling = db.scalars(select(Order).join(Listing).where(Listing.seller_id == user.id)
+        selling = db.scalars(select(Order).join(SellerQuote).where(SellerQuote.seller_id == user.id)
                              .order_by(Order.created_at.desc())).all()
         order_ids = {row.id for row in bought + selling}
         rows = db.scalars(select(Order).where(Order.id.in_(order_ids))
@@ -564,59 +826,154 @@ def orders():
         data = []
         for order in rows:
             data.append({
-                "id": order.id, "status": order.status.value, "created_at": order.created_at,
-                "transfer_due_at": order.transfer_due_at, "total_paise": order.total_paise,
+                "id": order.id,
+                "status": order.status.value,
+                "created_at": order.created_at,
+                "transfer_due_at": order.transfer_due_at,
+                "total_paise": order.total_paise,
                 "subtotal_paise": order.subtotal_paise,
+                "delivery_fee_paise": order.delivery_fee_paise,
                 "buyer_fee_paise": order.buyer_fee_paise,
                 "seller_fee_paise": order.seller_fee_paise,
                 "buyer_fee_percent": order.buyer_fee_percent,
                 "seller_fee_percent": order.seller_fee_percent,
                 "seller_payout_paise": (order.payout.amount_paise if order.payout
                                         else order.subtotal_paise - order.seller_fee_paise),
-                "transfer_to": order.transfer_to, "is_buyer": order.buyer_id == user.id,
-                "listing": public_listing(order.listing),
+                "transfer_to": order.transfer_to,
+                "delivery_address": order.delivery_address,
+                "is_buyer": order.buyer_id == user.id,
+                "quote": public_quote(order.quote),
+                "porter_booking": order.porter_booking,
                 "events": list(reversed(order.events)),
                 "transfer_proofs": db.scalars(select(TransferProof).where(
-                    TransferProof.order_id == order.id)).all(),
+                    TransferProof.order_id == order.id,
+                    TransferProof.uploaded_by == ProofUploader.SELLER)).all(),
             })
     return render_template("order.html", orders=data)
 
 
-@app.post("/checkout/<listing_id>")
+@app.post("/orders/<order_id>/availability")
 @login_required
-def checkout(listing_id):
-    transfer_to = request.form.get("transfer_to", "").strip()
-    if len(transfer_to) < 5 or len(transfer_to) > 320:
-        abort(400, "Enter the phone number or email address used by your ticketing app.")
+def confirm_order_availability(order_id):
+    order_uuid = parse_uuid(order_id)
+    with SessionLocal.begin() as db:
+        order = locked_order(db, order_uuid)
+        if g.user.id != order.quote.seller_id:
+            abort(403)
+        if order.status is not OrderStatus.AWAITING_AVAILABILITY:
+            abort(409)
+        answer = request.form.get("available")
+        if answer == "yes":
+            services.confirm_availability(db, order_uuid, g.user.id)
+        elif answer == "no":
+            services.release_deal(db, order, "Ticket no longer available.", g.user.id)
+        else:
+            abort(400)
+    send_order_update_emails(order_uuid, exclude_user_id=g.user.id)
+    return redirect(url_for("orders"))
+
+
+@app.post("/orders/<order_id>/pay")
+@login_required
+def pay_order(order_id):
+    order_uuid = parse_uuid(order_id)
     gateway = payment_gateway()
     with SessionLocal.begin() as db:
+        order = locked_order(db, order_uuid)
+        if g.user.id != order.buyer_id:
+            abort(403)
+        if order.status is not OrderStatus.PENDING_PAYMENT:
+            abort(409)
         buyer = db.get(User, g.user.id)
-        phone = cashfree_phone(buyer.phone)
-        order = services.create_order(db, parse_uuid(listing_id), buyer.id, transfer_to)
-        order_id, amount = order.id, order.total_paise
-        customer = {"customer_id": buyer.id.hex, "customer_name": buyer.full_name,
-                    "customer_email": buyer.email, "customer_phone": phone}
-    try:
+        customer = {
+            "customer_id": buyer.id.hex,
+            "customer_name": buyer.full_name,
+            "customer_email": buyer.email,
+            "customer_phone": cashfree_phone(buyer.phone),
+        }
         site_url = app.config["SITE_URL"]
-        result = gateway.create_order(order_id.hex, amount, customer,
-                                      f"{site_url}/order.html",
-                                      f"{site_url}/webhooks/cashfree")
-    except (CashfreeError, httpx.HTTPError, ValueError):
-        with SessionLocal.begin() as db:
-            order = db.get(Order, order_id, with_for_update=True)
-            if order.status is OrderStatus.PENDING_PAYMENT:
-                order.status = OrderStatus.CANCELLED
-                order.listing.status = ListingStatus.LIVE
-        raise
-    payment_session_id = result.get("payment_session_id") if isinstance(result, dict) else None
-    if not payment_session_id:
-        with SessionLocal.begin() as db:
-            order = db.get(Order, order_id, with_for_update=True)
-            if order.status is OrderStatus.PENDING_PAYMENT:
-                order.status = OrderStatus.CANCELLED
-                order.listing.status = ListingStatus.LIVE
-        abort(502, "Cashfree did not return a payment session.")
+        result = gateway.create_order(
+            order.id.hex, order.total_paise, customer,
+            f"{site_url}/order.html", f"{site_url}/webhooks/cashfree",
+        )
+        payment_session_id = (
+            result.get("payment_session_id") if isinstance(result, dict) else None
+        )
+        if not payment_session_id:
+            abort(502, "Cashfree did not return a payment session.")
     return render_template("checkout.html", payment_session_id=payment_session_id)
+
+
+@app.post("/orders/<order_id>/cancel")
+@login_required
+def cancel_order(order_id):
+    order_uuid = parse_uuid(order_id)
+    with SessionLocal.begin() as db:
+        order = locked_order(db, order_uuid)
+        if g.user.id != order.buyer_id:
+            abort(403)
+        if order.status not in (
+            OrderStatus.AWAITING_AVAILABILITY,
+            OrderStatus.PENDING_PAYMENT,
+        ):
+            abort(409)
+        ask_id = order.quote.ask_id
+        services.release_deal(db, order, "Buyer cancelled the deal.", g.user.id)
+    send_order_update_emails(order_uuid, exclude_user_id=g.user.id)
+    if request.form.get("next") == "quotes":
+        return redirect(url_for("view_ask", ask_id=ask_id))
+    return redirect(url_for("orders"))
+
+
+@app.post("/orders/<order_id>/porter")
+@login_required
+def book_porter(order_id):
+    order_uuid = parse_uuid(order_id)
+    pickup_address = request.form.get("pickup_address", "").strip()
+    pickup_phone = request.form.get("pickup_phone", "").strip()
+    if len(pickup_address) < 10:
+        abort(400, "Enter a complete pickup address for Porter.")
+    if len(re.sub(r"\D", "", pickup_phone)) < 10:
+        abort(400, "Enter a valid 10-digit pickup phone number.")
+
+    with SessionLocal() as db:
+        order = db.get(Order, order_uuid)
+        if not order or order.quote.seller_id != g.user.id:
+            abort(403)
+        if order.status is not OrderStatus.AWAITING_TRANSFER:
+            raise services.FlowError("Order is not awaiting delivery")
+        if order.quote.delivery_format is not DeliveryFormat.COURIER:
+            raise services.FlowError("Porter booking is only for physical ticket delivery")
+        seller_name = order.quote.seller.full_name
+        buyer_name = order.buyer.full_name
+        drop_phone = order.buyer.phone or order.transfer_to
+        drop_address = order.delivery_address or order.transfer_to
+        fee_paise = order.delivery_fee_paise
+
+    porter_res = PorterClient().create_booking(
+        request_id=order_uuid.hex,
+        pickup_name=seller_name,
+        pickup_phone=pickup_phone,
+        pickup_address=pickup_address,
+        drop_name=buyer_name,
+        drop_phone=drop_phone,
+        drop_address=drop_address,
+        estimated_fee_paise=fee_paise,
+    )
+    with SessionLocal.begin() as db:
+        services.book_porter_and_dispatch(
+            db,
+            order_id=order_uuid,
+            seller_id=g.user.id,
+            porter_order_id=porter_res["order_id"],
+            pickup_address=pickup_address,
+            pickup_phone=pickup_phone,
+            tracking_url=porter_res.get("tracking_url"),
+            estimated_fee_paise=fee_paise,
+        )
+    send_order_update_emails(order_uuid, exclude_user_id=g.user.id)
+    flash(f"Porter pickup booked ({porter_res['order_id']}). Buyer notified.", "ok")
+    return redirect(url_for("orders"))
 
 
 @app.post("/orders/<order_id>/transferred")
@@ -625,25 +982,24 @@ def mark_transferred(order_id):
     proof = request.files.get("proof")
     if not proof or not proof.filename:
         abort(400, "Upload transfer evidence before marking the ticket as transferred.")
-    if not (proof.mimetype.startswith(("image/", "video/")) or proof.mimetype == "application/pdf"):
-        abort(400, "Transfer proof must be an image, video, or PDF.")
-    content = proof.read()
-    if not content or len(content) > 20 * 1024 * 1024:
-        abort(400, "The transfer evidence is empty or larger than 20 MB.")
-    ext = Path(secure_filename(proof.filename)).suffix.lower()[:10] or ".proof"
+    content, kind, content_type, ext = read_proof_upload(proof, 20 * 1024 * 1024)
     storage_key = f"private/transfers/{uuid.uuid4().hex}{ext}"
-    put_private_object(storage_key, content, proof.mimetype)
+    put_private_object(storage_key, content, content_type)
     try:
         with SessionLocal.begin() as db:
             order_uuid = parse_uuid(order_id)
             services.mark_transferred(db, order_uuid, g.user.id)
-            db.add(TransferProof(order_id=order_uuid,
-                                 storage_key=storage_key))
+            db.add(TransferProof(
+                order_id=order_uuid,
+                storage_key=storage_key,
+                uploaded_by=ProofUploader.SELLER,
+                kind=kind,
+            ))
     except Exception:
         cleanup_uncommitted_upload(storage_key)
         raise
     send_order_update_emails(order_uuid, exclude_user_id=g.user.id)
-    flash("Ticket transfer has been recorded.", "ok")
+    flash("Official transfer recorded.", "ok")
     return redirect(url_for("orders"))
 
 
@@ -654,7 +1010,7 @@ def confirm_receipt(order_id):
     with SessionLocal.begin() as db:
         services.confirm_receipt(db, order_uuid, g.user.id)
     send_order_update_emails(order_uuid, exclude_user_id=g.user.id)
-    flash("Receipt confirmed. Seller payout is now pending admin release.", "ok")
+    flash("Venue entry confirmed! Seller payout is now queued for release.", "ok")
     return redirect(url_for("orders"))
 
 
@@ -664,9 +1020,57 @@ def dispute(order_id):
     reason = request.form.get("reason", "").strip()
     if not reason:
         abort(400, "Explain the issue.")
+    video = request.files.get("entry_video")
+    photo = request.files.get("entry_photo")
+    if not video or not video.filename or not photo or not photo.filename:
+        abort(400, "Upload both an entry-gate video and a ticket/rejection photo.")
     order_uuid = parse_uuid(order_id)
-    with SessionLocal.begin() as db:
-        services.open_dispute(db, order_uuid, g.user.id, reason[:1000])
+    with SessionLocal() as db:
+        order = db.get(Order, order_uuid)
+        if not order:
+            abort(404)
+        if order.buyer_id != g.user.id:
+            abort(403)
+        if order.status is not OrderStatus.AWAITING_CONFIRMATION:
+            abort(409)
+
+    video_data, video_kind, video_type, video_ext = read_proof_upload(
+        video, 50 * 1024 * 1024, ProofKind.VIDEO
+    )
+    photo_data, photo_kind, photo_type, photo_ext = read_proof_upload(
+        photo, 10 * 1024 * 1024, ProofKind.IMAGE
+    )
+    proof_keys = [
+        f"private/transfers/{uuid.uuid4().hex}{video_ext}",
+        f"private/transfers/{uuid.uuid4().hex}{photo_ext}",
+    ]
+    put_private_object(proof_keys[0], video_data, video_type)
+    try:
+        put_private_object(proof_keys[1], photo_data, photo_type)
+    except Exception:
+        cleanup_uncommitted_upload(proof_keys[0])
+        raise
+    try:
+        with SessionLocal.begin() as db:
+            services.open_dispute(db, order_uuid, g.user.id, reason[:1000])
+            db.add_all([
+                TransferProof(
+                    order_id=order_uuid,
+                    storage_key=proof_keys[0],
+                    uploaded_by=ProofUploader.BUYER,
+                    kind=video_kind,
+                ),
+                TransferProof(
+                    order_id=order_uuid,
+                    storage_key=proof_keys[1],
+                    uploaded_by=ProofUploader.BUYER,
+                    kind=photo_kind,
+                ),
+            ])
+    except Exception:
+        for key in proof_keys:
+            cleanup_uncommitted_upload(key)
+        raise
     send_order_update_emails(order_uuid, exclude_user_id=g.user.id)
     flash("Dispute opened. Seller payout is frozen pending review.", "ok")
     return redirect(url_for("orders"))
@@ -676,22 +1080,16 @@ def dispute(order_id):
 @admin_required
 def admin():
     with SessionLocal() as db:
-        review = db.scalars(select(Listing).where(Listing.status == ListingStatus.IN_REVIEW)
-                            .order_by(Listing.created_at)).all()
         payouts = db.scalars(select(Order).where(Order.status == OrderStatus.PAYOUT_PENDING)
                              .order_by(Order.created_at)).all()
         disputes = db.scalars(select(Dispute).where(Dispute.status == DisputeStatus.OPEN)
                               .order_by(Dispute.created_at)).all()
-        review_items = [{"listing": public_listing(row), "id": row.id,
-                         "seller": row.seller.full_name,
-                         "booking_ref": row.booking_ref,
-                         "proof": next((r.id for r in row.recordings if not r.purged_at), None)}
-                        for row in review]
-        payout_items = [{"id": o.id, "listing": public_listing(o.listing),
-                         "seller": o.listing.seller.full_name,
+        payout_items = [{"id": o.id, "quote": public_quote(o.quote),
+                         "seller": o.quote.seller.full_name,
                          "upi": o.payout.upi_id if o.payout else "",
                          "amount": o.payout.amount_paise if o.payout else 0,
                          "subtotal": o.subtotal_paise,
+                         "delivery_fee": o.delivery_fee_paise,
                          "seller_fee": o.seller_fee_paise,
                          "buyer_fee": o.buyer_fee_paise,
                          "buyer_total": o.total_paise,
@@ -699,36 +1097,21 @@ def admin():
                          "buyer_fee_percent": o.buyer_fee_percent,
                          "released": o.payout.cashfree_released_at if o.payout else None}
                         for o in payouts]
-        dispute_items = [{"id": d.id, "reason": d.reason, "listing": public_listing(d.order.listing),
+        dispute_items = [{"id": d.id, "reason": d.reason, "quote": public_quote(d.order.quote),
                           "amount": d.order.total_paise,
+                          "proof_id": next((r.id for r in d.order.quote.recordings if not r.purged_at), None),
                           "proofs": db.scalars(select(TransferProof).where(
-                              TransferProof.order_id == d.order_id)).all()} for d in disputes]
-    return render_template("admin.html", reviews=review_items, payouts=payout_items,
-                           disputes=dispute_items)
-
-
-@app.get("/admin/proofs/<recording_id>")
-@admin_required
-def view_proof(recording_id):
-    from flask import send_file
-    with SessionLocal() as db:
-        recording = db.get(ProofRecording, parse_uuid(recording_id))
-        if not recording or recording.purged_at:
-            abort(404)
-        storage_key = recording.storage_key
-    suffix = Path(storage_key.replace("\\", "/")).suffix.lower()
-    if suffix not in VIDEO_MIMES:
-        abort(404)
-    try:
-        content = get_private_object(storage_key)
-    except FileNotFoundError:
-        abort(404)
-    normalized_key = storage_key.replace("\\", "/")
-    response = send_file(io.BytesIO(content), mimetype=VIDEO_MIMES[suffix],
-                         download_name=Path(normalized_key).name, as_attachment=False)
-    response.cache_control.private = True
-    response.cache_control.no_store = True
-    return response
+                              TransferProof.order_id == d.order_id,
+                              TransferProof.uploaded_by == ProofUploader.SELLER)).all(),
+                          "buyer_proofs": [
+                              {"order_id": proof.order_id, "id": proof.id,
+                               "kind": proof.kind.value}
+                              for proof in db.scalars(select(TransferProof).where(
+                                  TransferProof.order_id == d.order_id,
+                                  TransferProof.uploaded_by == ProofUploader.BUYER,
+                              )).all()
+                          ]} for d in disputes]
+    return render_template("admin.html", payouts=payout_items, disputes=dispute_items)
 
 
 @app.get("/orders/<order_id>/proofs/<proof_id>")
@@ -741,7 +1124,7 @@ def view_transfer_proof(order_id, proof_id):
         if not order or not proof or proof.order_id != order.id:
             abort(404)
         is_admin = g.user.role is Role.ADMIN
-        is_party = order.buyer_id == g.user.id or order.listing.seller_id == g.user.id
+        is_party = order.buyer_id == g.user.id or order.quote.seller_id == g.user.id
         if not (is_admin or is_party):
             abort(403)
         storage_key = proof.storage_key
@@ -754,25 +1137,11 @@ def view_transfer_proof(order_id, proof_id):
     normalized_key = storage_key.replace("\\", "/")
     content_type = mimetypes.guess_type(normalized_key)[0] or "application/octet-stream"
     response = send_file(io.BytesIO(content), mimetype=content_type,
-                         download_name=Path(normalized_key).name, as_attachment=True)
+                     download_name=Path(normalized_key).name,
+                     as_attachment=proof.kind is ProofKind.PDF)
     response.cache_control.private = True
     response.cache_control.no_store = True
     return response
-
-
-@app.post("/admin/listings/<listing_id>/review")
-@admin_required
-def review_listing(listing_id):
-    approved = request.form.get("decision") == "approve"
-    checks = {name: request.form.get(name) == "on" for name in (
-        "name_matches", "event_matches", "booking_ref_matches",
-        "price_matches", "code_visible", "no_editing_signs",
-    )}
-    reason = request.form.get("reason", "").strip() or None
-    with SessionLocal.begin() as db:
-        services.review_listing(db, parse_uuid(listing_id), g.user.id, approved, checks, reason)
-    flash("Listing approved." if approved else "Listing rejected.", "ok")
-    return redirect(url_for("admin"))
 
 
 @app.post("/admin/orders/<order_id>/release")
@@ -784,7 +1153,7 @@ def release_payout(order_id):
         order = db.get(Order, order_uuid)
         if not order or order.status is not OrderStatus.PAYOUT_PENDING or not order.payout:
             raise services.FlowError("No payout pending")
-        vendor_id = order.listing.seller.cashfree_vendor_id
+        vendor_id = order.quote.seller.cashfree_vendor_id
         if not vendor_id:
             raise services.FlowError("Seller must complete Cashfree payout setup first")
         amount = order.payout.amount_paise
@@ -880,13 +1249,14 @@ def cashfree_webhook():
                                            amount_paise, payment.get("payment_group") or "unknown")
                 notification_needed = True
             elif order.payment is None:
+                if order.status is OrderStatus.PENDING_PAYMENT:
+                    services.release_deal(
+                        db, order, "Cashfree payment amount mismatch. Refund queued."
+                    )
                 db.add(Payment(order_id=order.id, provider="cashfree",
                                provider_payment_id=provider_payment_id, amount_paise=amount_paise,
                                method=payment.get("payment_group") or "unknown",
                                status=PaymentStatus.REFUND_PENDING))
-                order.status = OrderStatus.CANCELLED
-                if order.listing.status is ListingStatus.RESERVED:
-                    order.listing.status = ListingStatus.LIVE
                 db.add(services.OrderEvent(order_id=order.id,
                                            message="Late or mismatched Cashfree payment. Refund queued."))
                 notification_needed = True
@@ -919,7 +1289,6 @@ def cashfree_webhook():
 def run_jobs():
     """Reconcile overdue orders and process pending refunds."""
     process_payment_jobs()
-
 
 
 @app.cli.command("migrate-private-uploads-to-s3")

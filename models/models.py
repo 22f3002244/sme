@@ -1,4 +1,4 @@
-"""SortMyEntries database models (SQLAlchemy 2.0, PostgreSQL). Money is stored in paise."""
+"""SortMyEntries database models (SQLAlchemy 2.0, PostgreSQL/SQLite). Money is stored in paise."""
 from __future__ import annotations
 
 import enum
@@ -73,6 +73,7 @@ class Role(enum.Enum):
     USER = "user"
     ADMIN = "admin"
 
+
 class Category(enum.Enum):
     CONCERTS = "concerts"
     CRICKET = "cricket"
@@ -80,21 +81,32 @@ class Category(enum.Enum):
     MOVIES = "movies"
     FESTIVALS = "festivals"
 
+
 class DeliveryFormat(enum.Enum):
     APP_TRANSFER = "app"
     QR_FORWARD = "qr"
     PDF = "pdf"
     COURIER = "post"
 
-class ListingStatus(enum.Enum):
-    IN_REVIEW = "in_review"
-    LIVE = "live"
-    RESERVED = "reserved"
-    SOLD = "sold"
+
+class AskStatus(enum.Enum):
+    OPEN = "open"
+    LOCKED = "locked"
+    FULFILLED = "fulfilled"
+    CANCELLED = "cancelled"
+    EXPIRED = "expired"
+
+
+class QuoteStatus(enum.Enum):
+    PENDING = "pending"
+    ACCEPTED = "accepted"
     REJECTED = "rejected"
-    REMOVED = "removed"
+    WITHDRAWN = "withdrawn"
+    SOLD = "sold"
+
 
 class OrderStatus(enum.Enum):
+    AWAITING_AVAILABILITY = "awaiting_availability"
     PENDING_PAYMENT = "pending_payment"
     AWAITING_TRANSFER = "awaiting_transfer"
     AWAITING_CONFIRMATION = "awaiting_confirmation"
@@ -104,6 +116,7 @@ class OrderStatus(enum.Enum):
     REFUNDED = "refunded"
     CANCELLED = "cancelled"
 
+
 class PaymentStatus(enum.Enum):
     CREATED = "created"
     HELD = "held"
@@ -112,10 +125,23 @@ class PaymentStatus(enum.Enum):
     REFUNDED = "refunded"
     FAILED = "failed"
 
+
+class ProofUploader(enum.Enum):
+    SELLER = "seller"
+    BUYER = "buyer"
+
+
+class ProofKind(enum.Enum):
+    VIDEO = "video"
+    IMAGE = "image"
+    PDF = "pdf"
+
+
 class PayoutStatus(enum.Enum):
     PENDING = "pending"
     PAID = "paid"
     FAILED = "failed"
+
 
 class DisputeStatus(enum.Enum):
     OPEN = "open"
@@ -143,103 +169,119 @@ class User(Base):
     notify_new_listings: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[datetime] = created()
 
-    listings: Mapped[list[Listing]] = relationship(back_populates="seller")
+    asks: Mapped[list[BuyerAsk]] = relationship(back_populates="buyer")
+    quotes: Mapped[list[SellerQuote]] = relationship(back_populates="seller")
     orders: Mapped[list[Order]] = relationship(back_populates="buyer")
 
+    @property
+    def is_verified_seller(self) -> bool:
+        return bool(self.phone and self.upi_id and self.cashfree_vendor_id)
 
-# ---------- listings and verification ----------
-_ACTIVE_LISTING = text("status IN ('in_review','live','reserved','sold')")
 
-class Listing(Base):
-    __tablename__ = "listings"
+# ---------- buyer asks, seller quotes, and proof recordings ----------
+class BuyerAsk(Base):
+    __tablename__ = "buyer_asks"
     __table_args__ = (
-        CheckConstraint("quantity BETWEEN 1 AND 6", name="quantity"),
-        CheckConstraint("paid_unit_paise > 0", name="paid_positive"),
-        CheckConstraint(f"markup_percent BETWEEN 0 AND {MAX_MARKUP_PERCENT}", name="markup_range"),
-        # the price cap, enforced by the database itself
-        CheckConstraint(f"unit_price_paise * 100 <= paid_unit_paise * {100 + MAX_MARKUP_PERCENT}", name="price_cap"),
-        # one booking can only be listed once at a time
-        Index("uq_listings_active_booking", "booking_platform", "booking_ref", unique=True,
-              postgresql_where=_ACTIVE_LISTING, sqlite_where=_ACTIVE_LISTING),
-        Index("ix_listings_search", "status", "city", "category", "event_at"),
+        CheckConstraint("quantity BETWEEN 1 AND 6", name="ask_quantity"),
+        CheckConstraint("budget_unit_paise > 0", name="ask_budget_positive"),
+        Index("ix_buyer_asks_search", "status", "city", "category", "event_at"),
     )
     id: Mapped[uuid.UUID] = pk()
-    seller_id: Mapped[uuid.UUID] = fk("users.id")
+    buyer_id: Mapped[uuid.UUID] = fk("users.id")
     event_name: Mapped[str] = mapped_column(String(200))
     category: Mapped[Category] = enum_col(Category)
     city: Mapped[str] = mapped_column(String(80))
-    venue: Mapped[str] = mapped_column(String(200))
+    venue: Mapped[str] = mapped_column(String(200), default="")
     event_at: Mapped[datetime]
-    seat: Mapped[str] = mapped_column(String(120))
-    quantity: Mapped[int] = mapped_column(default=1)  # sold together
+    ticket_category: Mapped[str] = mapped_column(String(120))  # e.g. GA, VIP, Lounge
+    quantity: Mapped[int] = mapped_column(default=1)
+    budget_unit_paise: Mapped[int] = mapped_column(BigInteger)
+    status: Mapped[AskStatus] = enum_col(AskStatus, default=AskStatus.OPEN, index=True)
+    created_at: Mapped[datetime] = created()
+
+    buyer: Mapped[User] = relationship(back_populates="asks")
+    quotes: Mapped[list[SellerQuote]] = relationship(back_populates="ask", order_by="SellerQuote.created_at.desc()")
+
+
+_ACTIVE_QUOTE = text("status IN ('pending','accepted','sold')")
+
+
+class SellerQuote(Base):
+    __tablename__ = "seller_quotes"
+    __table_args__ = (
+        CheckConstraint("quantity BETWEEN 1 AND 6", name="quote_quantity"),
+        CheckConstraint("paid_unit_paise > 0", name="quote_paid_positive"),
+        CheckConstraint(f"markup_percent BETWEEN 0 AND {MAX_MARKUP_PERCENT}", name="quote_markup_range"),
+        # Anti-inflated resale cap enforced by the database itself
+        CheckConstraint(f"unit_price_paise * 100 <= paid_unit_paise * {100 + MAX_MARKUP_PERCENT}", name="quote_price_cap"),
+        Index("uq_quotes_active_booking", "booking_platform", "booking_ref", unique=True,
+              postgresql_where=_ACTIVE_QUOTE, sqlite_where=_ACTIVE_QUOTE),
+    )
+    id: Mapped[uuid.UUID] = pk()
+    ask_id: Mapped[uuid.UUID] = fk("buyer_asks.id")
+    seller_id: Mapped[uuid.UUID] = fk("users.id")
+    event_name: Mapped[str] = mapped_column(String(200))
+    ticket_type: Mapped[str] = mapped_column(String(120))
+    quantity: Mapped[int] = mapped_column(default=1)
     booking_platform: Mapped[str] = mapped_column(String(60))
     booking_ref: Mapped[str] = mapped_column(String(100))
     delivery_format: Mapped[DeliveryFormat] = enum_col(DeliveryFormat)
     paid_unit_paise: Mapped[int] = mapped_column(BigInteger)
     markup_percent: Mapped[int]
     unit_price_paise: Mapped[int] = mapped_column(BigInteger)
-    verification_code: Mapped[str] = mapped_column(String(16))  # shown on screen during recording
-    status: Mapped[ListingStatus] = enum_col(ListingStatus, default=ListingStatus.IN_REVIEW)
+    verification_code: Mapped[str] = mapped_column(String(16))
+    masking_confirmed: Mapped[bool] = mapped_column(default=False)
+    status: Mapped[QuoteStatus] = enum_col(QuoteStatus, default=QuoteStatus.PENDING, index=True)
+    rejection_reason: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = created()
 
-    seller: Mapped[User] = relationship(back_populates="listings")
-    recordings: Mapped[list[ProofRecording]] = relationship(back_populates="listing")
-    reviews: Mapped[list[ListingReview]] = relationship(back_populates="listing")
+    ask: Mapped[BuyerAsk] = relationship(back_populates="quotes")
+    seller: Mapped[User] = relationship(back_populates="quotes")
+    recordings: Mapped[list[ProofRecording]] = relationship(back_populates="quote")
 
 
 class ProofRecording(Base):
     __tablename__ = "proof_recordings"
     id: Mapped[uuid.UUID] = pk()
-    listing_id: Mapped[uuid.UUID] = fk("listings.id")
+    quote_id: Mapped[uuid.UUID] = fk("seller_quotes.id")
     storage_key: Mapped[str] = mapped_column(String(500))     # private object storage, never a public URL
     sha256: Mapped[str] = mapped_column(String(64), unique=True)  # blocks re-uploading the same file
     size_bytes: Mapped[int] = mapped_column(BigInteger)
     purge_after: Mapped[datetime | None]
     purged_at: Mapped[datetime | None]
     created_at: Mapped[datetime] = created()
-    listing: Mapped[Listing] = relationship(back_populates="recordings")
+
+    quote: Mapped[SellerQuote] = relationship(back_populates="recordings")
 
 
-class ListingReview(Base):
-    __tablename__ = "listing_reviews"
-    id: Mapped[uuid.UUID] = pk()
-    listing_id: Mapped[uuid.UUID] = fk("listings.id")
-    admin_id: Mapped[uuid.UUID] = fk("users.id")
-    approved: Mapped[bool]
-    name_matches: Mapped[bool] = mapped_column(default=False)
-    event_matches: Mapped[bool] = mapped_column(default=False)
-    booking_ref_matches: Mapped[bool] = mapped_column(default=False)
-    price_matches: Mapped[bool] = mapped_column(default=False)
-    code_visible: Mapped[bool] = mapped_column(default=False)
-    no_editing_signs: Mapped[bool] = mapped_column(default=False)
-    reason: Mapped[str | None] = mapped_column(Text)
-    created_at: Mapped[datetime] = created()
-    listing: Mapped[Listing] = relationship(back_populates="reviews")
-
-
-# ---------- orders and money ----------
+# ---------- orders, delivery, and money ----------
 _OPEN_ORDER = text("status NOT IN ('refunded','cancelled')")
+
 
 class Order(Base):
     __tablename__ = "orders"
     __table_args__ = (
         CheckConstraint("subtotal_paise > 0", name="subtotal_positive"),
+        CheckConstraint("delivery_fee_paise >= 0", name="delivery_fee_nonnegative"),
         CheckConstraint("buyer_fee_paise >= 0", name="buyer_fee_nonnegative"),
         CheckConstraint("seller_fee_paise >= 0 AND seller_fee_paise < subtotal_paise",
                         name="seller_fee_range"),
         CheckConstraint("total_paise > 0", name="total_positive"),
-        CheckConstraint("total_paise = subtotal_paise + buyer_fee_paise", name="buyer_total"),
+        CheckConstraint("total_paise = subtotal_paise + delivery_fee_paise + buyer_fee_paise",
+                        name="buyer_total"),
         CheckConstraint("buyer_fee_percent BETWEEN 0 AND 100", name="buyer_fee_percent"),
         CheckConstraint("seller_fee_percent BETWEEN 0 AND 100", name="seller_fee_percent"),
-        # two buyers can never hold the same listing
-        Index("uq_orders_open_listing", "listing_id", unique=True,
+        Index("uq_orders_open_quote", "quote_id", unique=True,
               postgresql_where=_OPEN_ORDER, sqlite_where=_OPEN_ORDER),
     )
     id: Mapped[uuid.UUID] = pk()
-    listing_id: Mapped[uuid.UUID] = fk("listings.id")
+    quote_id: Mapped[uuid.UUID] = fk("seller_quotes.id")
+    ask_id: Mapped[uuid.UUID] = fk("buyer_asks.id")
     buyer_id: Mapped[uuid.UUID] = fk("users.id")
-    transfer_to: Mapped[str] = mapped_column(String(320))  # buyer phone or email on the booking app
+    transfer_to: Mapped[str] = mapped_column(String(320))
+    delivery_address: Mapped[str | None] = mapped_column(Text)
     subtotal_paise: Mapped[int] = mapped_column(BigInteger)
+    delivery_fee_paise: Mapped[int] = mapped_column(BigInteger, default=0)
     buyer_fee_paise: Mapped[int] = mapped_column(BigInteger)
     seller_fee_paise: Mapped[int] = mapped_column(BigInteger)
     buyer_fee_percent: Mapped[int]
@@ -252,10 +294,30 @@ class Order(Base):
     created_at: Mapped[datetime] = created()
 
     buyer: Mapped[User] = relationship(back_populates="orders")
-    listing: Mapped[Listing] = relationship()
+    quote: Mapped[SellerQuote] = relationship()
+    ask: Mapped[BuyerAsk] = relationship()
     payment: Mapped[Payment | None] = relationship(back_populates="order")
     payout: Mapped[Payout | None] = relationship(back_populates="order")
+    porter_booking: Mapped[PorterBooking | None] = relationship(back_populates="order")
     events: Mapped[list[OrderEvent]] = relationship(back_populates="order", order_by="OrderEvent.created_at")
+
+
+class PorterBooking(Base):
+    """Porter courier booking for physical ticket delivery."""
+    __tablename__ = "porter_bookings"
+    id: Mapped[uuid.UUID] = pk()
+    order_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("orders.id"), unique=True)
+    porter_order_id: Mapped[str] = mapped_column(String(100), unique=True)
+    pickup_address: Mapped[str] = mapped_column(Text)
+    drop_address: Mapped[str] = mapped_column(Text)
+    pickup_phone: Mapped[str] = mapped_column(String(20))
+    drop_phone: Mapped[str] = mapped_column(String(20))
+    status: Mapped[str] = mapped_column(String(40), default="booked")
+    tracking_url: Mapped[str | None] = mapped_column(String(500))
+    estimated_fee_paise: Mapped[int] = mapped_column(BigInteger, default=0)
+    created_at: Mapped[datetime] = created()
+
+    order: Mapped[Order] = relationship(back_populates="porter_booking")
 
 
 class Payment(Base):
@@ -264,7 +326,7 @@ class Payment(Base):
     id: Mapped[uuid.UUID] = pk()
     order_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("orders.id"), unique=True)
     provider: Mapped[str] = mapped_column(String(40))
-    provider_payment_id: Mapped[str] = mapped_column(String(120), unique=True)  # makes webhooks idempotent
+    provider_payment_id: Mapped[str] = mapped_column(String(120), unique=True)
     amount_paise: Mapped[int] = mapped_column(BigInteger)
     method: Mapped[str] = mapped_column(String(30))
     status: Mapped[PaymentStatus] = enum_col(PaymentStatus, default=PaymentStatus.CREATED)
@@ -280,7 +342,7 @@ class Payout(Base):
     order_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("orders.id"), unique=True)
     seller_id: Mapped[uuid.UUID] = fk("users.id")
     amount_paise: Mapped[int] = mapped_column(BigInteger)
-    upi_id: Mapped[str] = mapped_column(EncryptedText())  # snapshot at time of payout
+    upi_id: Mapped[str] = mapped_column(EncryptedText())
     status: Mapped[PayoutStatus] = enum_col(PayoutStatus, default=PayoutStatus.PENDING, index=True)
     issued_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
     utr: Mapped[str | None] = mapped_column(String(64), unique=True)
@@ -296,6 +358,12 @@ class TransferProof(Base):
     order_id: Mapped[uuid.UUID] = fk("orders.id")
     storage_key: Mapped[str | None] = mapped_column(String(500))
     courier_tracking: Mapped[str | None] = mapped_column(String(100))
+    uploaded_by: Mapped[ProofUploader] = enum_col(
+        ProofUploader, default=ProofUploader.SELLER, server_default="seller"
+    )
+    kind: Mapped[ProofKind] = enum_col(
+        ProofKind, default=ProofKind.IMAGE, server_default="image"
+    )
     created_at: Mapped[datetime] = created()
 
 
@@ -309,6 +377,7 @@ class Dispute(Base):
     resolution_note: Mapped[str | None] = mapped_column(Text)
     resolved_at: Mapped[datetime | None]
     created_at: Mapped[datetime] = created()
+    order: Mapped[Order] = relationship()
 
 
 class OrderEvent(Base):

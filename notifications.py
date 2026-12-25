@@ -27,14 +27,14 @@ def send_order_update_emails(order_id, exclude_user_id=None) -> int:
             if event is None:
                 log.error("Cannot send order notification: order %s has no timeline event.", order_id)
                 return 0
-            recipients = [order.buyer, order.listing.seller]
+            recipients = [order.buyer, order.quote.seller]
             data = [
                 (user.id, user.email, user.full_name)
                 for user in recipients
                 if user.notify_email and user.id != exclude_user_id
             ]
             event_message = event.message
-            event_name = order.listing.event_name
+            event_name = order.quote.event_name
     except SQLAlchemyError:
         log.exception("Could not load order %s for email notifications.", order_id)
         return 0

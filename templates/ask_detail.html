@@ -1,0 +1,110 @@
+{% extends "base.html" %}
+{% block title %}{{ ask.event }} · Ask · SortMyEntries{% endblock %}
+{% from "_art.html" import art %}
+{% block content %}
+<div class="stack">
+  <div><a href="/">← All asks</a>
+    <div class="row between">
+      <h1>{{ ask.event }}</h1>
+      <span class="tag {% if ask.status == 'open' %}ok{% elif ask.status == 'locked' %}warn{% else %}{% endif %}">{{ ask.status|title }}</span>
+    </div>
+    <p class="sub">{{ ask.date_display }} · {{ ask.venue ~ ', ' if ask.venue else '' }}{{ ask.city }}</p>
+  </div>
+  <div class="banner">{{ art(ask.category) }}</div>
+  <section class="card"><h2>Buyer ask</h2><dl>
+    <dt>Category</dt><dd>{{ ask.category|title }}</dd>
+    <dt>Ticket type requested</dt><dd>{{ ask.ticket_category }}</dd>
+    <dt>Quantity needed</dt><dd>{{ ask.qty }}</dd>
+    <dt>Target budget</dt><dd class="big">{{ ask.budget_paise|inr }} each</dd>
+    <dt>Posted by</dt><dd>{{ ask.buyer_name }}</dd>
+  </dl>
+  {% if is_buyer and ask.status == 'open' %}
+    <form method="post" action="/asks/{{ ask.id }}/cancel" style="margin-top:12px">
+      <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+      <button class="danger">Cancel ask</button>
+    </form>
+  {% elif not is_buyer and ask.status == 'open' %}
+    {% if current_user %}
+      <div style="margin-top:12px"><a class="btn" href="/ask/{{ ask.id }}/quote">Submit a quote with proof</a></div>
+    {% else %}
+      <div style="margin-top:12px"><a class="btn" href="/login.html">Sign in to submit a quote</a></div>
+    {% endif %}
+  {% endif %}
+  </section>
+
+  {% if is_buyer %}
+  <section class="stack">
+    <h2>Quotes received ({{ quotes|length }})</h2>
+    {% if ask.status == 'locked' %}<p class="note">A deal is locked. <a href="/order.html">Pay, exit or switch quotes</a>.</p>{% endif %}
+    {% for q in quotes %}
+      <div class="card stack">
+        <div class="row between">
+          <div><h3>{{ q.ticket_type }} × {{ q.qty }} — {{ q.price_paise|inr }} each</h3>
+            <p class="hint">Seller: {{ q.seller }} {% if q.seller_verified %}<span class="tag ok">Verified seller</span>{% endif %} · {{ q.format }}</p>
+          </div>
+          <div class="row">
+            <span class="tag {% if q.within_budget %}ok{% else %}warn{% endif %}">{% if q.within_budget %}Within budget{% else %}Above budget{% endif %}</span>
+            <span class="tag">+{{ q.markup }}% over face value</span>
+            <span class="tag {% if q.status == 'accepted' %}ok{% elif q.status == 'rejected' %}bad{% else %}warn{% endif %}">{{ q.status|title }}</span>
+          </div>
+        </div>
+        <div class="cols">
+          <div class="stack">
+            {% if q.proof_id %}
+              <p class="hint">Masked booking proof (QR codes, barcodes, booking IDs, name, phone and email masked):</p>
+              <video controls playsinline src="/quotes/{{ q.id }}/proof"></video>
+            {% else %}
+              <p class="note bad">Proof recording unavailable.</p>
+            {% endif %}
+          </div>
+          <div class="stack">
+            <dl>
+              <dt>Face value paid</dt><dd>{{ q.paid_paise|inr }} each</dd>
+              <dt>Quoted ticket subtotal</dt><dd>{{ q.subtotal_paise|inr }}</dd>
+              {% if q.delivery_fee_paise > 0 %}
+                <dt>Porter physical delivery fee</dt><dd>{{ q.delivery_fee_paise|inr }}</dd>
+              {% endif %}
+              <dt>Platform fee ({{ q.buyer_fee_percent }}%)</dt><dd>{{ q.buyer_fee_paise|inr }}</dd>
+              <dt>Total to pay</dt><dd class="big">{{ q.buyer_total_paise|inr }}</dd>
+            </dl>
+            {% if q.status == 'pending' and ask.status == 'open' %}
+              <form method="post" action="/quotes/{{ q.id }}/accept" class="stack">
+                <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+                <label>{% if q.delivery_format == 'post' %}Your mobile number for Porter delivery{% else %}Phone or email on your booking app{% endif %}
+                  <input name="transfer_to" required minlength="5" maxlength="320">
+                </label>
+                {% if q.delivery_format == 'post' %}
+                  <label>Full delivery address for Porter<textarea name="delivery_address" required minlength="10" maxlength="500"></textarea></label>
+                {% endif %}
+                <button>Lock deal ({{ q.buyer_total_paise|inr }}), pay after seller confirms</button>
+              </form>
+              <form method="post" action="/quotes/{{ q.id }}/reject" class="row">
+                <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+                <input name="reason" placeholder="Optional rejection reason" maxlength="300">
+                <button class="danger">Reject</button>
+              </form>
+            {% elif q.rejection_reason %}
+              <p class="hint">Reason: {{ q.rejection_reason }}</p>
+            {% endif %}
+          </div>
+        </div>
+      </div>
+    {% else %}
+      <p class="note">No quotes yet. Verified sellers browsing open asks can submit quotes with masked proof here.</p>
+    {% endfor %}
+  </section>
+  {% elif quotes %}
+  <section class="stack">
+    <h2>Your submitted quotes</h2>
+    {% for q in quotes %}
+      <div class="card">
+        <div class="row between">
+          <b>{{ q.ticket_type }} × {{ q.qty }} @ {{ q.price_paise|inr }} each</b>
+          <span class="tag">{{ q.status|title }}</span>
+        </div>
+      </div>
+    {% endfor %}
+  </section>
+  {% endif %}
+</div>
+{% endblock %}

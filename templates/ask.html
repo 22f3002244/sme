@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Post an ask · SortMyEntries{% endblock %}
+{% block content %}
+<div><h1>Post a ticket ask</h1><p class="sub">Tell verified sellers what you need. They will submit quotes with masked screen-recording proof, capped at 10% over face value.</p></div>
+<form method="post" action="/ask.html" class="stack">
+  <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+  <section class="card"><h2>1. Event &amp; ticket details</h2><div class="fields">
+    <label>Event name<input name="event_name" maxlength="200" required placeholder="e.g. Coldplay Music of the Spheres"></label>
+    <label>Category<select name="category" required>{% for category in categories %}<option value="{{ category.value }}">{{ category.value|title }}</option>{% endfor %}</select></label>
+    <label>Event date<input name="event_date" type="date" required></label>
+    <label>Event time (12-hour)<input name="event_time" type="text" inputmode="numeric" placeholder="07:30 PM" pattern="(0?[1-9]|1[0-2]):[0-5][0-9] ?(AM|PM)" required><small>Enter time as hh:mm AM or PM.</small></label>
+    <label>City<select name="city" required><option value="" disabled selected>Select a city</option>{% for city in cities %}<option value="{{ city }}">{{ city }}</option>{% endfor %}</select></label>
+    <label>Venue (optional)<input name="venue" maxlength="200" placeholder="e.g. DY Patil Stadium"></label>
+    <label>Ticket category<input name="ticket_category" maxlength="120" required placeholder="e.g. GA, Lounge, Fanpit"></label>
+    <label>Quantity<input name="quantity" type="number" min="1" max="6" value="1" required></label>
+    <label>Budget per ticket (₹)<input name="budget_unit_rupees" type="number" min="1" step="0.01" required placeholder="3000"></label>
+  </div>
+  <div><button>Post ask</button></div>
+  </section>
+</form>
+{% endblock %}

@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}Quote for {{ ask.event }} · SortMyEntries{% endblock %}
+{% block content %}
+<div>
+  <a href="/ask/{{ ask.id }}">← Back to ask</a>
+  <h1>Submit a quote</h1>
+  <p class="sub">Buyer ask: <strong>{{ ask.event }}</strong> · {{ ask.date_display }} · {{ ask.city }} · {{ ask.qty }} × {{ ask.ticket_category }} (budget {{ ask.budget_paise|inr }} each)</p>
+</div>
+
+{% if not current_user.is_verified_seller %}
+  <section class="card stack">
+    <p class="note warn">You must complete seller verification (mobile number, UPI ID, and Cashfree payout setup) before submitting a quote.</p>
+    <div class="row"><a class="btn" href="/account.html">Update mobile &amp; UPI</a><a class="btn ghost" href="/sell.html#payout-setup">Complete Cashfree verification</a></div>
+  </section>
+{% endif %}
+
+<form method="post" action="/ask/{{ ask.id }}/quote" enctype="multipart/form-data" data-recorder-form class="stack">
+  <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+  <section class="card"><h2>1. Your ticket quote</h2><div class="fields">
+    <label>Ticket type / section<input name="ticket_type" maxlength="120" value="{{ ask.ticket_category }}" required></label>
+    <label>Quantity<input name="quantity" type="number" min="1" max="{{ ask.qty }}" value="{{ ask.qty }}" required></label>
+    <label>Booked on<input name="booking_platform" maxlength="60" required placeholder="BookMyShow, District, etc."></label>
+    <label>Booking ID (kept private, must be masked in video)<input name="booking_ref" maxlength="100" required></label>
+    <label>Delivery method<select name="delivery_format" required>{% for fmt, label in delivery_formats %}<option value="{{ fmt.value }}">{{ label }}</option>{% endfor %}</select>
+      <small>Digital uses the organizer's official transfer feature. Physical uses a Porter pickup booked through the platform ({{ porter_fee_paise|inr }} delivery fee paid by buyer).</small>
+    </label>
+  </div></section>
+
+  <section class="card"><h2>2. Masked screen recording proof</h2>
+    <p>Show this one-time code while recording your ticket in your booking app:</p>
+    <div class="code">{{ verification_code }}</div><input type="hidden" name="verification_code" value="{{ verification_code }}">
+    <ul>
+      <li><strong>Mask all sensitive details:</strong> QR codes, barcodes, booking IDs, your name, phone number, and email MUST be masked or hidden before/during recording.</li>
+      <li>Show the event name, date, ticket category/seat, quantity, and price paid.</li>
+    </ul>
+    <div class="row">
+      <button type="button" id="start-recording">Record screen</button>
+      <button type="button" id="stop-recording" class="ghost" hidden>Stop and attach</button>
+      <span id="recording-timer" class="rec" hidden></span>
+    </div>
+    <p id="recording-status" class="note" role="status" aria-live="polite">Choose the screen or window with your booking app, then stop sharing in the browser toolbar. The video attaches here automatically.</p>
+    <label>Or upload an existing masked recording<input id="proof" type="file" name="proof" accept="video/*" required><small>Video only; maximum 50 MB. Kept in private storage and deleted 15 days after the event unless an open dispute requires it.</small></label>
+    <video id="proof-preview" controls playsinline hidden></video>
+    <button type="button" id="remove-proof" class="danger" hidden>Remove recording</button>
+    <label class="check"><input type="checkbox" name="masking_confirmed" required><span>I confirm that QR codes, barcodes, booking IDs, name, phone, and email are masked in this recording.</span></label>
+  </section>
+
+  <section class="card"><h2>3. Price &amp; anti-inflated resale cap</h2><div class="fields">
+    <label>Face value paid per ticket (₹)<input name="paid_unit_rupees" type="number" min="1" step="0.01" required></label>
+    <label>Markup (%)<input name="markup_percent" type="number" min="0" max="{{ max_markup }}" value="0" required></label>
+  </div>
+    <p class="hint">Resale prices are strictly capped at +{{ max_markup }}% over face value to stop inflated reselling. After the buyer confirms entry at the venue, you receive your payout minus a 3% platform fee.</p>
+    <div><button {% if not current_user.is_verified_seller %}disabled{% endif %}>Submit quote &amp; proof</button></div>
+  </section>
+</form>
+<script src="{{ asset_url('sell.js') }}" defer></script>
+{% endblock %}

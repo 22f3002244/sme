@@ -31,9 +31,12 @@ scheduled jobs, and CloudWatch logs.
    private: losing or changing it makes stored UPI data unreadable. For local
    HTTP, keep `SITE_URL=http://localhost:5000` and
    `COOKIE_SECURE=false`; secure-only cookies prevent the Google OAuth state
-   from being sent back to an HTTP localhost callback. In Google Cloud Console,
-   configure `http://localhost:5000/auth/google/callback` as an authorized
-   redirect URI for a Web application OAuth client.
+   from being sent back to an HTTP localhost callback. In development, OAuth
+   uses the host you opened the app with. In Google Cloud Console, configure
+   the matching callback as an authorized redirect URI (for example,
+   `http://localhost:5000/auth/google/callback` or
+   `http://127.0.0.1:5000/auth/google/callback`) for a Web application OAuth
+   client. Register both if you use both hosts.
 4. To test checkout and seller payouts, set Cashfree sandbox credentials and
    the `CASHFREE_BUSINESS_TYPE` value provided for the Easy Split account. Do
    not use production credentials locally. The app can start and Google sign-in
@@ -57,9 +60,13 @@ an AWS region, a verified SES sender, and an HTTPS CloudFront URL.
 
 For a fresh database, initialize the schema explicitly with
 `flask --app app init-db`. Production app startup does not run schema DDL.
-If upgrading a database created by the earlier app version, apply
-`migrations/001_platform_fees.sql` once before restarting. Existing orders are
-backfilled with zero fees so historical totals and payouts remain unchanged.
+When upgrading an existing PostgreSQL database, apply the migrations in order
+before restarting. `migrations/004_availability_and_dispute_proofs.sql` adds the
+seller-availability order status and private proof ownership/type metadata.
+For an existing reverse-marketplace SQLite database, run
+`python migrations/004_availability_and_dispute_proofs_sqlite.py` with
+`DATABASE_URL` pointing to that database. The SQLite migration checks the order
+table layout before changing it.
 
 ## AWS production deployment
 
@@ -67,7 +74,9 @@ backfilled with zero fees so historical totals and payouts remain unchanged.
   an Application Load Balancer). Start it with
   `gunicorn --workers 2 --bind 0.0.0.0:8000 --access-logfile - --error-logfile - wsgi:app`.
   The `/healthz` endpoint checks the RDS connection for load-balancer health
-  checks.
+  checks. Flask accepts request bodies up to 65 MiB for buyer dispute evidence;
+  configure any Nginx or other reverse proxy in front of Gunicorn to accept at
+  least 65 MiB as well (for Nginx, `client_max_body_size 65m;`).
 - **RDS:** Set `DATABASE_URL` to
   `postgresql+psycopg://USER:PASSWORD@HOST:5432/DB?sslmode=require`. Allow
   PostgreSQL ingress only from the EC2 and Lambda security groups. Run
@@ -150,8 +159,11 @@ verified against the raw request body. Set `SITE_URL` to your public HTTPS
 origin and register `https://your-domain.example/auth/google/callback` as the
 Google callback when deployed.
 
-The Lambda payment reconciliation job cancels stale unpaid checkouts, refunds
-overdue transfers, and retries pending refunds. Seller payouts require Cashfree
+The Lambda payment reconciliation job releases deals after 30 minutes without
+seller availability confirmation or buyer payment, refunds overdue transfers,
+and retries pending refunds. Buyer dispute evidence is limited to a 50 MiB
+video and a 10 MiB image, validated by file signatures and stored privately.
+Seller payouts require Cashfree
 Easy Split vendor onboarding and admin settlement release. An admin must verify
 the actual settlement in Cashfree before recording its UTR.
 

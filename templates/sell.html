@@ -1,53 +1,34 @@
 {% extends "base.html" %}
-{% block title %}Sell a ticket · SortMyEntries{% endblock %}
+{% block title %}Quote buyer asks · SortMyEntries{% endblock %}
 {% block content %}
-<div><h1>Sell a ticket</h1><p class="sub">Submit your ticket details and a booking screen recording. Listings are held for review before publication.</p></div>
-<form method="post" action="/sell.html" enctype="multipart/form-data" class="stack">
-  <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
-  <section class="card"><h2>1. Ticket details</h2><div class="fields">
-    <label>Event name<input name="event_name" maxlength="200" required></label>
-    <label>Category<select name="category" required>{% for category in categories %}<option value="{{ category.value }}">{{ category.value|title }}</option>{% endfor %}</select></label>
-    <label>Event date<input name="event_date" type="date" required></label>
-    <label>Event time (12-hour)<input name="event_time" type="text" inputmode="numeric" placeholder="07:30 PM" pattern="(0?[1-9]|1[0-2]):[0-5][0-9] ?(AM|PM)" required><small>Enter time as hh:mm AM or PM.</small></label>
-    <label>City<select name="city" required><option value="" disabled selected>Select a city</option>{% for city in cities %}<option value="{{ city }}">{{ city }}</option>{% endfor %}</select></label>
-    <label>Venue<input name="venue" maxlength="200" required></label>
-    <label>Seat or section<input name="seat" maxlength="120" required></label>
-    <label>Number of tickets<input name="quantity" type="number" min="1" max="6" value="1" required></label>
-    <label>Booked on<input name="booking_platform" maxlength="60" required placeholder="BookMyShow, District, etc."></label>
-    <label>Booking ID<input name="booking_ref" maxlength="100" required></label>
-    <label>Delivery format<select name="delivery_format" required>{% for fmt, label in delivery_formats %}<option value="{{ fmt.value }}">{{ label }}</option>{% endfor %}</select></label>
-  </div></section>
-  <section class="card"><h2>2. Booking proof</h2>
-    <p>Show this one-time code while recording your booking history. Do not open or reveal the ticket QR/barcode.</p>
-    <div class="code">{{ verification_code }}</div><input type="hidden" name="verification_code" value="{{ verification_code }}">
-    <ul><li>Show the account name or phone, event, date, seat, booking ID and price paid.</li><li>Do not show any QR code or barcode.</li></ul>
-    <div class="row">
-      <button type="button" id="start-recording">Record screen</button>
-      <button type="button" id="stop-recording" class="ghost" hidden>Stop and attach</button>
-      <span id="recording-timer" class="rec" hidden></span>
+<div><h1>Quote buyer asks</h1><p class="sub">Browse open buyer asks and submit a quote with a masked screen recording of your ticket.</p></div>
+
+<section class="stack">
+  <h2>Open asks you can quote</h2>
+  {% for ask in asks %}
+    <div class="card row between">
+      <div>
+        <h3>{{ ask.event }}</h3>
+        <p class="hint">{{ ask.date_display }} · {{ ask.city }} · {{ ask.qty }} × {{ ask.ticket_category }} · Budget {{ ask.budget_paise|inr }} each</p>
+      </div>
+      <a class="btn" href="/ask/{{ ask.id }}/quote">Submit quote</a>
     </div>
-    <p id="recording-status" class="note" role="status" aria-live="polite">Choose the screen or window with your booking, then stop sharing in the browser toolbar. The video attaches here automatically.</p>
-    <label>Or upload an existing recording<input id="proof" type="file" name="proof" accept="video/*" required><small>Video only; maximum 50 MB. No audio is captured by in-app recording. The file is uploaded with your listing, kept in private storage, and deleted 15 days after the event unless an open dispute requires it.</small></label>
-    <video id="proof-preview" controls playsinline hidden></video>
-    <button type="button" id="remove-proof" class="danger" hidden>Remove recording</button>
-  </section>
-  <section class="card"><h2>3. Price</h2><div class="fields">
-    <label>Price paid per ticket (₹)<input name="paid_unit_rupees" type="number" min="1" step="0.01" required></label>
-    <label>Markup (%)<input name="markup_percent" type="number" min="0" max="10" value="5" required></label>
-  </div>
-    <p class="hint">The backend calculates the listed price and enforces the 10% maximum.</p>
-    <p class="hint">After buyer confirmation, you will receive your payout after deducting a 3% platform fee.</p>
-    <label class="check"><input type="checkbox" required><span>I own this ticket, its terms allow transfer, and it is not listed elsewhere.</span></label>
-    <div><button>Submit for review</button></div>
-  </section>
-</form>
-<section class="card">
-  <h2>Seller payout setup</h2>
-  <p class="hint">Complete your verification before your listing can be approved.</p>
-  <form method="post" action="/seller/payout-setup" class="fields">
-    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
-    <label>PAN<input name="pan" maxlength="10" pattern="[A-Za-z]{5}[0-9]{4}[A-Za-z]" required></label><button>Set up seller payouts</button>
-  </form>
+  {% else %}
+    <p class="note">No open buyer asks from other users right now.</p>
+  {% endfor %}
 </section>
-<script src="{{ asset_url('sell.js') }}" defer></script>
+
+<section id="payout-setup" class="card stack">
+  <h2>Seller verification &amp; payout setup</h2>
+  {% if current_user.is_verified_seller %}
+    <p class="note ok">Your seller account is verified and ready to submit quotes.</p>
+  {% else %}
+    <p class="hint">Add your mobile number and UPI ID in <a href="/account.html">Account settings</a>, then complete PAN verification for Cashfree payouts.</p>
+    <form method="post" action="/seller/payout-setup" class="fields">
+      <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+      <label>PAN<input name="pan" maxlength="10" pattern="[A-Za-z]{5}[0-9]{4}[A-Za-z]" required></label>
+      <button>Verify &amp; set up payouts</button>
+    </form>
+  {% endif %}
+</section>
 {% endblock %}

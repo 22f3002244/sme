@@ -15,7 +15,7 @@
   <nav>
     {{ link('/', 'Explore') }}
     {% if current_user %}
-      {{ link('/sell.html', 'Sell') }}{{ link('/order.html', 'My orders') }}{{ link('/account.html', 'Account') }}
+      {{ link('/ask.html', 'Ask') }}{{ link('/sell.html', 'Quote') }}{{ link('/order.html', 'My orders') }}{{ link('/account.html', 'Account') }}
       {% if current_user.role.value == "admin" %}{{ link('/admin.html', 'Admin') }}{% endif %}
     {% else %}
       {{ link('/login.html', 'Sign in') }}
@@ -28,7 +28,8 @@
   {% endwith %}
   {% block content %}{% endblock %}
 </main>
-<footer class="wrap">SortMyEntries</footer>
+<footer class="wrap">SortMyEntries · Reverse Ticket Marketplace</footer>
 <script src="{{ asset_url('ui.js') }}" defer></script>
+<script src="{{ asset_url('mask.js') }}" defer></script>
 </body>
 </html>

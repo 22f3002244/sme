@@ -4,11 +4,11 @@ from datetime import timedelta
 
 import httpx
 from sqlalchemy import select
+from botocore.exceptions import BotoCoreError
 
 from models import (
     Dispute,
     DisputeStatus,
-    Listing,
     Order,
     OrderStatus,
     Payment,
@@ -32,10 +32,17 @@ def process_payment_jobs():
     notification_order_ids = set()
 
     with SessionLocal.begin() as db:
+        unconfirmed_ids = db.scalars(
+            select(Order.id).where(
+                Order.status == OrderStatus.AWAITING_AVAILABILITY,
+                Order.created_at < now - timedelta(minutes=30),
+            ).with_for_update(skip_locked=True)
+        ).all()
+
         stale_ids = db.scalars(
             select(Order.id).where(
                 Order.status == OrderStatus.PENDING_PAYMENT,
-                Order.created_at < now - timedelta(minutes=20),
+                Order.created_at < now - timedelta(minutes=30),
             ).with_for_update(skip_locked=True)
         ).all()
 
@@ -46,7 +53,8 @@ def process_payment_jobs():
             ).with_for_update(skip_locked=True)
         ).all()
 
-        services.cancel_unpaid_orders(db, timedelta(minutes=20))
+        services.cancel_unconfirmed_orders(db, timedelta(minutes=30))
+        services.cancel_unpaid_orders(db, timedelta(minutes=30))
         services.refund_overdue_transfers(db)
 
         payment_ids = db.scalars(
@@ -56,6 +64,7 @@ def process_payment_jobs():
         ).all()
 
         notification_order_ids.update(stale_ids)
+        notification_order_ids.update(unconfirmed_ids)
         notification_order_ids.update(overdue_ids)
 
     for order_id in notification_order_ids:
@@ -101,22 +110,25 @@ def process_payment_jobs():
 
     return processed_refunds
 
-
 def purge_expired_recordings(db, now):
     expired_proofs = db.scalars(
         select(ProofRecording)
-        .join(Listing)
-        .where(Listing.event_at <= now - timedelta(days=15))
+        .where(
+            ProofRecording.purge_after.is_not(None),
+            ProofRecording.purge_after <= now,
+            ProofRecording.purged_at.is_(None),
+        )
+        .with_for_update(skip_locked=True)
     ).all()
 
-    deleted = 0
+    purged = 0
 
     for proof in expired_proofs:
         has_open_dispute = db.scalar(
             select(Dispute.id)
             .join(Order)
             .where(
-                Order.listing_id == proof.listing_id,
+                Order.quote_id == proof.quote_id,
                 Dispute.status == DisputeStatus.OPEN,
             )
             .limit(1)
@@ -127,14 +139,14 @@ def purge_expired_recordings(db, now):
 
         try:
             delete_private_object(proof.storage_key)
-        except (OSError, ValueError):
+        except (OSError, ValueError, BotoCoreError, RuntimeError):
             log.exception(
                 "Could not purge expired proof recording %s",
                 proof.id,
             )
             continue
 
-        db.delete(proof)
-        deleted += 1
+        proof.purged_at = now
+        purged += 1
 
-    return deleted
+    return purged

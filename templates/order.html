@@ -1,71 +1,133 @@
 {% extends "base.html" %}
 {% block title %}Order updates · SortMyEntries{% endblock %}
 {% block content %}
-<div><h1>Order updates</h1><p class="sub">Buyer payment, ticket transfer, receipt confirmation, then seller settlement.</p></div>
+<div><h1>Order updates</h1><p class="sub">Lock a deal, seller confirms availability, you pay, the ticket is delivered, and the seller is paid after venue entry.</p></div>
 <div class="stack">
 {% for order in orders %}
+  {% set ask_url = '/ask/' ~ order.quote.ask_id if order.quote.ask_id else '/' %}
   <section class="card">
-    <div class="row between"><h2>{{ order.listing.event }}</h2><span class="tag {% if order.status == 'completed' %}ok{% elif order.status in ['disputed','refunded','cancelled'] %}bad{% else %}warn{% endif %}">{{ order.status|replace("_", " ")|title }}</span></div>
+    <div class="row between"><h2>{{ order.quote.event }}</h2><span class="tag {% if order.status == 'completed' %}ok{% elif order.status in ['disputed','refunded','cancelled'] %}bad{% else %}warn{% endif %}">{{ order.status|replace("_", " ")|title }}</span></div>
     <div class="cols">
-      <div class="stack">
-        <dl><dt>Order</dt><dd class="mono">{{ order.id }}</dd><dt>When</dt><dd>{{ order.listing.date_display }}</dd>
-          <dt>Seat / quantity</dt><dd>{{ order.listing.seat }} × {{ order.listing.qty }}</dd>
+      <div class="stack order-details">
+        <dl><dt>Order</dt><dd class="mono">{{ order.id }}</dd><dt>When</dt><dd>{{ order.quote.date_display }}</dd>
+          <dt>Ticket type / quantity</dt><dd>{{ order.quote.ticket_type }} × {{ order.quote.qty }}</dd>
+          <dt>Delivery method</dt><dd>{{ order.quote.format }}</dd>
           <dt>Ticket subtotal</dt><dd>{{ order.subtotal_paise|inr }}</dd>
+          {% if order.delivery_fee_paise > 0 %}<dt>Porter delivery fee</dt><dd>{{ order.delivery_fee_paise|inr }}</dd>{% endif %}
           {% if order.is_buyer %}
             <dt>Buyer platform fee ({{ order.buyer_fee_percent }}%)</dt><dd>{{ order.buyer_fee_paise|inr }}</dd>
-            <dt>Total charged</dt><dd>{{ order.total_paise|inr }}</dd>
+            <dt>Order total</dt><dd>{{ order.total_paise|inr }}</dd>
+            <dt>Transfer / contact</dt><dd>{{ order.transfer_to }}</dd>
           {% else %}
-            <dt>Seller platform commission ({{ order.seller_fee_percent }}%)</dt><dd>-{{ order.seller_fee_paise|inr }}</dd>
+            <dt>Seller commission ({{ order.seller_fee_percent }}%)</dt><dd>-{{ order.seller_fee_paise|inr }}</dd>
             <dt>Seller net payout</dt><dd>{{ order.seller_payout_paise|inr }}</dd>
           {% endif %}
-          {% if order.is_buyer %}<dt>Transfer to</dt><dd>{{ order.transfer_to }}</dd>{% endif %}
-          {% if order.transfer_due_at %}<dt>Transfer deadline</dt><dd>{{ order.transfer_due_at.strftime("%Y-%m-%d %H:%M UTC") }}</dd>{% endif %}
+          {% if order.delivery_address %}<dt>Delivery address</dt><dd>{{ order.delivery_address }}</dd>{% endif %}
+          {% if order.porter_booking %}
+            <dt>Porter tracking</dt><dd>{{ order.porter_booking.porter_order_id }} ({{ order.porter_booking.status }}){% if order.porter_booking.tracking_url %} · <a href="{{ order.porter_booking.tracking_url }}" target="_blank" rel="noopener">Track</a>{% endif %}</dd>
+          {% endif %}
+          {% if order.transfer_due_at %}<dt>Delivery deadline</dt><dd>{{ order.transfer_due_at.strftime("%Y-%m-%d %H:%M UTC") }}</dd>{% endif %}
         </dl>
-        <div class="stack"><h3>Timeline</h3>{% for event in order.events %}
+        <div><h3>Timeline</h3>{% for event in order.events %}
           <p class="hint">{{ event.message }} · {{ event.created_at.strftime("%Y-%m-%d %H:%M UTC") }}</p>
         {% endfor %}</div>
       </div>
-      <div class="stack">
-        {% set stage = {'pending_payment':0,'awaiting_transfer':1,'awaiting_confirmation':2,'payout_pending':3,'completed':4}.get(order.status) %}
+
+      <div class="stack order-actions">
+        {% set stage = {'awaiting_availability':0,'pending_payment':1,'awaiting_transfer':2,'awaiting_confirmation':3,'payout_pending':4,'completed':5}.get(order.status) %}
         {% if stage is not none %}
-        <ol class="steps">{% for name in ['Buyer payment','Seller transfers the ticket','Buyer confirms receipt','Seller settlement'] %}
+        <ol class="steps">{% for name in ['Seller confirms availability','Buyer pays (held)','Seller delivers ticket','Buyer confirms entry','Seller paid'] %}
           <li class="{{ 'done' if loop.index0 < stage else 'now' if loop.index0 == stage else '' }}"><span class="dot">{{ '✓' if loop.index0 < stage else loop.index }}</span><div><b>{{ name }}</b></div></li>
         {% endfor %}</ol>
         {% endif %}
-        {% if not order.is_buyer and order.status == 'awaiting_transfer' %}
-          {% if order.listing.format == "Delivery via courier" %}
-            <p>Courier delivery: contact the buyer to arrange delivery and upload proof before the two-hour deadline.</p>
+
+        {% if order.status == 'awaiting_availability' %}
+          {% if order.is_buyer %}
+            <p>Waiting for the seller to confirm the ticket is still available. You haven't paid anything yet.</p>
           {% else %}
-            <p>In App transfer: send the ticket using your booking app before the two-hour deadline.</p>
+            <p>A buyer locked your quote. Is the ticket still available?</p>
+            <form method="post" action="/orders/{{ order.id }}/availability" class="row">
+              <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+              <button name="available" value="yes">Yes, available</button>
+              <button class="danger" name="available" value="no">No, not available</button>
+            </form>
           {% endif %}
-          <form method="post" action="/orders/{{ order.id }}/transferred" enctype="multipart/form-data" class="stack">
-            <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
-            <label>Transfer evidence (image, video, or PDF)<input type="file" name="proof" accept="image/*,video/*,.pdf" required></label>
-            <button>Mark as transferred</button>
-          </form>
-        {% elif order.is_buyer and order.status == 'awaiting_confirmation' %}
-          <p>Check that you have received the ticket and it has the right event, date and seat. Do not confirm from a screenshot alone.</p>
-          {% for proof in order.transfer_proofs %}<a href="/orders/{{ order.id }}/proofs/{{ proof.id }}">View seller transfer evidence</a>{% endfor %}
-          <form method="post" action="/orders/{{ order.id }}/confirm"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><button>I received the ticket</button></form>
-          <form method="post" action="/orders/{{ order.id }}/dispute" class="stack"><input type="hidden" name="_csrf" value="{{ csrf_token() }}">
-            <label>Report a problem<textarea name="reason" required maxlength="1000"></textarea></label><button class="danger">Open dispute</button>
-          </form>
-        {% elif order.status == 'payout_pending' %}
-          <p>Buyer confirmed. Seller settlement is waiting for admin release.</p>
+
         {% elif order.status == 'pending_payment' %}
-          <p>Waiting for payment confirmation. This page updates after the payment is verified.</p>
+          {% if order.is_buyer %}
+            <p>The seller confirmed availability. Pay to continue.</p>
+            <form method="post" action="/orders/{{ order.id }}/pay">
+              <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+              <button>Pay {{ order.total_paise|inr }}</button>
+            </form>
+          {% else %}
+            <p>Waiting for the buyer's payment. Don't send the ticket yet.</p>
+          {% endif %}
+
+        {% elif order.status == 'awaiting_transfer' and not order.is_buyer %}
+          {% if order.quote.delivery_format == 'post' %}
+            <p>Book a Porter pickup before the delivery deadline.</p>
+            <form method="post" action="/orders/{{ order.id }}/porter" class="stack">
+              <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+              <label>Pickup address<textarea name="pickup_address" required minlength="10" maxlength="500"></textarea></label>
+              <label>Pickup phone (10 digits)<input name="pickup_phone" type="tel" required minlength="10" maxlength="20"></label>
+              <button>Book Porter &amp; dispatch</button>
+            </form>
+          {% else %}
+            <p>Transfer using the organizer's official feature, then upload evidence before the deadline.</p>
+            <form method="post" action="/orders/{{ order.id }}/transferred" enctype="multipart/form-data" class="stack">
+              <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+              <label>Transfer evidence (image, video or PDF)<input type="file" name="proof" accept="image/*,video/*,.pdf" data-mask required><small>You can mask photos before sending. Videos and PDFs are sent as they are.</small></label>
+              <button>Mark as transferred</button>
+            </form>
+          {% endif %}
+
+        {% elif order.status == 'awaiting_transfer' %}
+          <p>Payment is held. Waiting for the seller to deliver your ticket.</p>
+
+        {% elif order.status == 'awaiting_confirmation' and order.is_buyer %}
+          <p>Confirm only after you have entered the venue. This releases the seller's payout.</p>
+          {% for proof in order.transfer_proofs %}<a href="/orders/{{ order.id }}/proofs/{{ proof.id }}">View seller transfer evidence</a>{% endfor %}
+          <form method="post" action="/orders/{{ order.id }}/confirm"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><button>I got entry</button></form>
+          <details>
+            <summary>Entry denied? Submit evidence</summary>
+            <form method="post" action="/orders/{{ order.id }}/dispute" enctype="multipart/form-data" class="stack">
+              <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+              <label>What happened?<textarea name="reason" required maxlength="1000"></textarea></label>
+              <label>Video at the entry gate<input type="file" name="entry_video" accept="video/*" data-max-mb="50" required><small>Show the gate and the refusal. Max 50 MB.</small></label>
+              <label>Photo of the ticket or rejection screen<input type="file" name="entry_photo" accept="image/*" data-mask data-max-mb="10" required><small>Mask QR codes and personal details. Max 10 MB.</small></label>
+              <button class="danger">Submit for review</button>
+            </form>
+          </details>
+
+        {% elif order.status == 'awaiting_confirmation' %}
+          <p>Ticket delivered. Waiting for the buyer to confirm entry.</p>
+        {% elif order.status == 'payout_pending' %}
+          <p>Payout approved for processing. Waiting for admin settlement.</p>
         {% elif order.status == 'disputed' %}
-          <p>Payment is held while an admin reviews the dispute.</p>
+          <p>Payment is held while an admin checks whether the ticket was valid.</p>
         {% elif order.status == 'completed' %}
           <p>Seller settlement has been confirmed.</p>
+        {% elif order.status in ['refunded','cancelled'] and order.is_buyer %}
+          <p>This deal is closed.</p>
+          <a class="btn" href="{{ ask_url }}">Look for other quotes</a>
         {% else %}
-          <p class="hint">No action is available for this order status.</p>
+          <p class="hint">No action is available for this order.</p>
+        {% endif %}
+
+        {% if order.is_buyer and order.status in ['awaiting_availability','pending_payment'] %}
+          <form method="post" action="/orders/{{ order.id }}/cancel" class="row">
+            <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+            <button class="ghost" name="next" value="quotes">See other quotes</button>
+            <button class="danger" name="next" value="exit">Exit deal</button>
+          </form>
+          <p class="hint">Either option cancels this locked deal.</p>
         {% endif %}
       </div>
     </div>
   </section>
 {% else %}
-  <section class="card"><p class="sub">No orders yet. Browse available tickets to get started.</p><a class="btn" href="/">Explore tickets</a></section>
+  <section class="card"><p class="sub">No orders yet.</p><a class="btn" href="/">Explore asks</a></section>
 {% endfor %}
 </div>
 {% endblock %}
